@@ -46,6 +46,10 @@ internal class ColorfulConsoleWriter : IConsoleWriter
     /// <param name="colorSchemes">The colors to use for text written to the SMAPI console.</param>
     public void SetColors(MonitorColorScheme colorSchemeId, Dictionary<MonitorColorScheme, Dictionary<ConsoleLogLevel, ConsoleColor>> colorSchemes)
     {
+#if SMAPI_FOR_ANDROID
+        this.SupportsColor = false;
+        this.Colors = null;
+#else
         if (colorSchemeId == MonitorColorScheme.None)
         {
             this.SupportsColor = false;
@@ -54,8 +58,11 @@ internal class ColorfulConsoleWriter : IConsoleWriter
         else
         {
             this.SupportsColor = this.TestColorSupport();
-            this.Colors = ColorfulConsoleWriter.GetConsoleColorScheme(this.Platform, colorSchemeId, colorSchemes);
+            this.Colors = this.SupportsColor
+                ? ColorfulConsoleWriter.GetConsoleColorScheme(this.Platform, colorSchemeId, colorSchemes)
+                : null;
         }
+#endif
     }
 
     /// <summary>Write a message line to the log.</summary>

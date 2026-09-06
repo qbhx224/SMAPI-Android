@@ -1,0 +1,109 @@
+#if SMAPI_FOR_ANDROID
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Xna.Framework;
+using StardewModdingAPI.Framework;
+using StardewModdingAPI.Internal;
+
+namespace StardewModdingAPI.AndroidRuntime.Loop;
+
+/// <summary>
+/// Frame-budgeted main-thread task dispatcher and tracked background task runner for Stardew Valley's mod hooks on Android.
+/// </summary>
+internal static class AndroidModHooks
+{
+    private readonly record struct MainThreadWorkItem(Task Task, string? Name);
+
+    private static readonly ConcurrentQueue<MainThreadWorkItem> MainThreadQueue = new();
+    private static readonly List<Task> ActiveBackgroundTasks = [];
+    private static readonly object BackgroundLock = new();
+    private static int activeBackgroundCount;
+
+    internal static double TaskBudgetMs { get; set; } = 8.0;
+
+    private static IMonitor Monitor => SCore.Instance.SMAPIMonitor;
+
+    internal static void Initialize()
+        => AndroidGameLoopHost.RegisterTick(OnGameTick);
+
+    internal static Task EnqueueMainThreadTask(Action callback, string? name = null)
+        => EnqueueMainThreadTask(new Task(callback), name);
+
+    internal static Task EnqueueMainThreadTask(Task task, string? name = null)
+    {
+        MainThreadQueue.Enqueue(new MainThreadWorkItem(task, name));
+        return task;
+    }
+
+    internal static Task RunBackgroundTask(Action callback, string taskId)
+        => RunBackgroundTask(new Task(callback), taskId);
+
+    internal static Task RunBackgroundTask(Task gameTask, string taskId)
+    {
+        Monitor.Log($"Starting Android background hook task '{taskId}'.");
+
+        Task runner = new(() =>
+        {
+            try
+            {
+                long start = Stopwatch.GetTimestamp();
+                gameTask.RunSynchronously();
+                double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                Monitor.Log($"Completed Android background hook task '{taskId}' in {elapsedMs:F1}ms.");
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"Android background hook task '{taskId}' failed:\n{ex.GetLogSummary()}", LogLevel.Error);
+            }
+        });
+
+        lock (BackgroundLock)
+        {
+            ActiveBackgroundTasks.Add(runner);
+            Volatile.Write(ref activeBackgroundCount, ActiveBackgroundTasks.Count);
+        }
+
+        runner.Start();
+        return runner;
+    }
+
+    private static bool OnGameTick(GameTime gameTime)
+    {
+        bool yieldGameUpdate = false;
+        double spentMs = 0;
+
+        while (MainThreadQueue.TryDequeue(out MainThreadWorkItem item))
+        {
+            yieldGameUpdate = true;
+            long start = Stopwatch.GetTimestamp();
+            item.Task.RunSynchronously();
+            spentMs += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+
+            if (spentMs > 2000)
+                Monitor.Log($"Main-thread task '{item.Name}' took {spentMs:F1}ms.", LogLevel.Warn);
+
+            if (spentMs > TaskBudgetMs)
+                break;
+        }
+
+        if (Volatile.Read(ref activeBackgroundCount) > 0)
+        {
+            lock (BackgroundLock)
+            {
+                if (ActiveBackgroundTasks.Count > 0)
+                    ActiveBackgroundTasks.RemoveAll(static t => t.IsCompleted);
+
+                Volatile.Write(ref activeBackgroundCount, ActiveBackgroundTasks.Count);
+                if (ActiveBackgroundTasks.Count > 0)
+                    yieldGameUpdate = true;
+            }
+        }
+
+        return yieldGameUpdate;
+    }
+}
+#endif

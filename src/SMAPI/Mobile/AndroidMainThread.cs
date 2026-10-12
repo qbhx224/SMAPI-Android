@@ -1,7 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -9,19 +6,45 @@ namespace StardewModdingAPI.Mobile;
 
 internal static class AndroidMainThread
 {
-    internal static Thread MainThread { get; private set; }
-    internal static int MainThreadID => MainThread.ManagedThreadId;
-    internal static bool IsOnMainThread => Thread.CurrentThread.ManagedThreadId == MainThreadID;
-    internal static bool IsOnBackgroundThread => IsOnMainThread is false;
+    private static Thread? mainThread;
+    private static int mainThreadId = -1;
 
-    //init at Program entry point
+    internal static Thread? MainThread => Volatile.Read(ref mainThread);
+    internal static int MainThreadID => Volatile.Read(ref mainThreadId);
+    internal static bool IsOnMainThread => Thread.CurrentThread.ManagedThreadId == Volatile.Read(ref mainThreadId);
+    internal static bool IsOnBackgroundThread => !IsOnMainThread;
+
+    /// <summary>Initial bind at program entry point (may later be rebound to the dedicated MonoGame loop thread).</summary>
     public static void Init(string[] args)
     {
-        MainThread = Thread.CurrentThread;
+        BindCurrentThread();
     }
+
+    /// <summary>Rebind main thread identity to the active MonoGame game-loop thread.</summary>
+    internal static void BindGameThread()
+    {
+        BindCurrentThread();
+    }
+
+    private static void BindCurrentThread()
+    {
+        Thread current = Thread.CurrentThread;
+        Volatile.Write(ref mainThread, current);
+        Volatile.Write(ref mainThreadId, current.ManagedThreadId);
+    }
+
     public static void InvokeOnMainThread(Action callback, string? taskName = null)
     {
-        var task = new Task(() => { callback(); });
+        ArgumentNullException.ThrowIfNull(callback);
+
+        // Short-circuit when already on the game thread to prevent self-deadlock.
+        if (IsOnMainThread)
+        {
+            callback();
+            return;
+        }
+
+        Task task = new(callback);
         AndroidSModHooks.AddTaskRunOnMainThread(task, taskName);
         task.Wait();
     }

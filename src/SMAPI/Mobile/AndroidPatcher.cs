@@ -2,6 +2,7 @@ using System;
 using HarmonyLib;
 using StardewModdingAPI.Framework;
 using StardewModdingAPI.Internal;
+using StardewModdingAPI.Mobile.Audio;
 using StardewModdingAPI.Mobile.Facade;
 using StardewModdingAPI.Mobile.Vectors;
 using StardewValley.Menus;
@@ -63,9 +64,13 @@ internal static class AndroidPatcher
 
         SetupModFix();
         ApplyHarmonyPatchAll();
+        AndroidAudioGuard.Init(harmony!);
+        AndroidLifecycleGuard.Init(harmony!);
+        AndroidSaveStreamOptimizer.Init(harmony!);
         VectorTypeConverterFix.ApplyPatch(harmony);
         MobileFarmChooserPatcher.Patch(harmony);
         LetterViewerMenuRewriter.ApplyPatch(harmony);
+        AndroidModFixManager.Instance.OnCorePatched(harmony!);
     }
 
 

@@ -20,13 +20,18 @@ internal static class ModFixPluginLoader
         if (!Directory.Exists(dir))
             return;
 
+        string[] dlls = Directory.GetFiles(dir, "*.dll", SearchOption.AllDirectories);
+        Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
+
         int loaded = 0;
         int failed = 0;
-        foreach (string dll in Directory.GetFiles(dir, "*.dll", SearchOption.AllDirectories))
+        foreach (string dll in dlls)
         {
             try
             {
                 var asm = Assembly.LoadFrom(dll);
+                string? pluginDir = Path.GetDirectoryName(dll);
+
                 foreach (var type in asm.GetTypes())
                 {
                     if (type.IsAbstract || !typeof(IMobileFixPlugin).IsAssignableFrom(type))
@@ -39,6 +44,9 @@ internal static class ModFixPluginLoader
                         monitor.Log($"Skipped mod fix plugin {asm.GetName().Name}: requires API v{plugin.ApiVersion}, current v{registry.ApiVersion}", LogLevel.Warn);
                         continue;
                     }
+
+                    if (!string.IsNullOrEmpty(pluginDir) && registry is AndroidModFixManager manager)
+                        manager.SetPluginDirectory(plugin, pluginDir);
 
                     plugin.Init(registry);
                     loaded++;

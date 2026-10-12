@@ -14,7 +14,7 @@ public static class MobileInputTool
 {
     public static void OverrideButton(SButton sButton, bool setDown)
     {
-        var input = Game1.input as SInputState;
-        input.OverrideButton(sButton, true);
+        if (Game1.input is SInputState input)
+            input.OverrideButton(sButton, setDown);
     }
 }

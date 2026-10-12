@@ -1,179 +1,216 @@
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
+using System.Buffers;
 using System.Reflection;
-using System.Text;
-using System.Threading.Tasks;
-using Android.Hardware.Lights;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
-using StardewModdingAPI.Framework;
-using StardewModdingAPI.Framework.ModLoading.Rewriters;
+using StardewModdingAPI.Mobile.Runtime;
 
 namespace StardewModdingAPI.Mobile.Facade;
+
 [HarmonyPatch]
 public static class Texture2DRewriter
 {
-    static void CropPixels(
-        Color[] srcPixels, Color[] dstPixels,
-        int srcWidth, int srcHeight,
-        int dstWidth, int dstHeight)
+    /// <summary>Bounded pool (up to 4M pixels = 16 MB per buffer) to avoid repeated LOH allocations during texture copies.</summary>
+    private static readonly ArrayPool<Color> CopyBuffers = ArrayPool<Color>.Create(maxArrayLength: 4 * 1024 * 1024, maxArraysPerBucket: 2);
+
+    private static readonly FieldInfo? WidthField = AccessTools.Field(typeof(Texture2D), "width");
+    private static readonly FieldInfo? HeightField = AccessTools.Field(typeof(Texture2D), "height");
+    private static readonly Action<Texture2D, int>? SetActualWidth = FastFieldAccessor.CreatePropertySetter<Texture2D, int>("ActualWidth");
+    private static readonly Action<Texture2D, int>? SetActualHeight = FastFieldAccessor.CreatePropertySetter<Texture2D, int>("ActualHeight");
+    private static readonly Func<Texture2D, float>? GetTexelWidth = FastFieldAccessor.CreatePropertyGetter<Texture2D, float>("TexelWidth");
+    private static readonly Action<Texture2D, float>? SetTexelWidth = FastFieldAccessor.CreatePropertySetter<Texture2D, float>("TexelWidth");
+    private static readonly Func<Texture2D, float>? GetTexelHeight = FastFieldAccessor.CreatePropertyGetter<Texture2D, float>("TexelHeight");
+    private static readonly Action<Texture2D, float>? SetTexelHeight = FastFieldAccessor.CreatePropertySetter<Texture2D, float>("TexelHeight");
+
+    public static readonly MethodInfo Fix_GetData_MethodInfo = AccessTools.Method(typeof(Texture2DRewriter), nameof(Fix_GetDataForPC));
+    public static readonly MethodInfo Fix_GetDataRange_MethodInfo = AccessTools.Method(typeof(Texture2DRewriter), nameof(Fix_GetDataRangeForPC));
+
+    /// <summary>
+    /// Copy a <paramref name="dstWidth"/> x <paramref name="dstHeight"/> logical pixel region from a
+    /// row-major source buffer whose row stride is <paramref name="srcStride"/> (Android power-of-two padding).
+    /// </summary>
+    internal static void CopyRows<T>(ReadOnlySpan<T> source, Span<T> destination, int srcStride, int dstWidth, int dstHeight)
     {
-        //Console.WriteLine($"Crop Pixel: src size: {srcWidth} x {srcHeight}");
-        //Console.WriteLine($"Crop Pixel: dst size: {dstWidth} x {dstHeight}");
+        if (dstWidth < 0 || dstHeight < 0 || srcStride < dstWidth)
+            throw new ArgumentException($"Invalid pixel crop dimensions: srcStride={srcStride}, dst={dstWidth}x{dstHeight}.");
 
-        //use simple loop
-        if (dstWidth <= 32 && dstHeight <= 32)
+        if (dstWidth == 0 || dstHeight == 0)
+            return;
+
+        long requiredSource = (long)srcStride * dstHeight;
+        long requiredDest = (long)dstWidth * dstHeight;
+        if (source.Length < requiredSource || destination.Length < requiredDest)
+            throw new ArgumentException($"Buffer too small for pixel crop: srcLen={source.Length} (need {requiredSource}), dstLen={destination.Length} (need {requiredDest}).");
+
+        if (srcStride == dstWidth)
         {
-            for (int y = 0; y < dstHeight; y++)
-            {
-                for (int x = 0; x < dstWidth; x++)
-                {
-                    int sourceIndex = y * srcWidth + x;
-                    int targetIndex = y * dstWidth + x;
-                    dstPixels[targetIndex] = srcPixels[sourceIndex];
-                }
-            }
-
+            source.Slice(0, (int)requiredDest).CopyTo(destination);
             return;
         }
 
-        //check if size height more than width
-        //we should ForEach in y
-        //!! if it's same size we don't crop,
-        //we just clone it
-
-        if (dstHeight > dstWidth)
-        {
-            Parallel.For(0, dstHeight, y =>
-            {
-                int sourceIndex = y * srcWidth;
-                int targetIndex = y * dstWidth;
-                Array.Copy(srcPixels, sourceIndex, dstPixels, targetIndex, dstWidth);
-            });
-        }
-        else if (dstHeight < dstWidth)
-        {
-            Parallel.For(0, dstWidth, x =>
-            {
-                int sourceIndex = x * srcHeight;
-                int targetIndex = x * dstHeight;
-                Array.Copy(srcPixels, sourceIndex, dstPixels, targetIndex, dstHeight);
-            });
-        }
-        else //it same size
-        {
-            Array.Copy(srcPixels, dstPixels, dstPixels.Length);
-        }
+        for (int y = 0; y < dstHeight; y++)
+            source.Slice(y * srcStride, dstWidth).CopyTo(destination.Slice(y * dstWidth, dstWidth));
     }
+
     public static void Fix_GetDataForPC(this Texture2D texture, Color[] data)
     {
+        if (texture.ActualWidth == texture.Width && texture.ActualHeight == texture.Height)
+        {
+            texture.GetData(data);
+            return;
+        }
+
+        ArgumentNullException.ThrowIfNull(data);
+
+        int actualCount = checked(texture.ActualWidth * texture.ActualHeight);
+        int logicalCount = checked(texture.Width * texture.Height);
+        Color[] scratch = CopyBuffers.Rent(actualCount);
         try
         {
-            if (texture.ActualWidth == texture.Width
-                && texture.ActualHeight == texture.Height)
-            {
-                //correct size
-                texture.GetData(data);
-                return;
-            }
-
-            var monitor = SCore.Instance.SMAPIMonitor;
-            //monitor.Log($"try fix GetDataForPC(); texture: {texture.Name}, crop resize to: {texture.Width}x{texture.Height}");
-
-            //correct to data pixels
-            Color[] srcPixels = new Color[texture.ActualWidth * texture.ActualHeight];
-            texture.GetData(srcPixels);
-
-            //crop image
-            CropPixels(srcPixels, data,
-                texture.ActualWidth, texture.ActualHeight,
-                texture.Width, texture.Height);
+            texture.GetData(scratch, 0, actualCount);
+            CopyRows<Color>(
+                source: scratch.AsSpan(0, actualCount),
+                destination: data.AsSpan(0, logicalCount),
+                srcStride: texture.ActualWidth,
+                dstWidth: texture.Width,
+                dstHeight: texture.Height
+            );
         }
-        catch (Exception e)
+        finally
         {
-            Console.WriteLine(e);
+            CopyBuffers.Return(scratch);
         }
     }
 
-    public static MethodInfo Fix_GetData_MethodInfo = AccessTools.Method(typeof(Texture2DRewriter), nameof(Fix_GetDataForPC));
+    public static void Fix_GetDataRangeForPC(this Texture2D texture, Color[] data, int startIndex, int elementCount)
+    {
+        int logicalCount = checked(texture.Width * texture.Height);
+        if ((texture.ActualWidth == texture.Width && texture.ActualHeight == texture.Height) || elementCount != logicalCount)
+        {
+            texture.GetData(data, startIndex, elementCount);
+            return;
+        }
+
+        ArgumentNullException.ThrowIfNull(data);
+        if (startIndex < 0 || elementCount < 0 || startIndex > data.Length - elementCount)
+            throw new ArgumentException($"Invalid destination pixel range: startIndex={startIndex}, elementCount={elementCount}, dataLength={data.Length}.");
+
+        int actualCount = checked(texture.ActualWidth * texture.ActualHeight);
+        Color[] scratch = CopyBuffers.Rent(actualCount);
+        try
+        {
+            texture.GetData(scratch, 0, actualCount);
+            CopyRows<Color>(
+                source: scratch.AsSpan(0, actualCount),
+                destination: data.AsSpan(startIndex, elementCount),
+                srcStride: texture.ActualWidth,
+                dstWidth: texture.Width,
+                dstHeight: texture.Height
+            );
+        }
+        finally
+        {
+            CopyBuffers.Return(scratch);
+        }
+    }
+
     public static bool RewriterCallback(
         MapMethodWithCallback mapMethod,
         MethodReference method,
-        ModuleDefinition module, ILProcessor cil, Instruction instruction)
+        ModuleDefinition module,
+        ILProcessor cil,
+        Instruction instruction)
     {
+        if (method is GenericInstanceMethod generic
+            && generic.HasThis
+            && generic.Name == "GetData"
+            && generic.DeclaringType.FullName == typeof(Texture2D).FullName
+            && generic.GenericArguments.Count == 1
+            && generic.GenericArguments[0].FullName == typeof(Color).FullName
+            && generic.ReturnType.FullName == "System.Void"
+            && (generic.Parameters.Count == 1 || generic.Parameters.Count == 3)
+            && generic.Parameters[0].ParameterType is ArrayType { IsVector: true, ElementType: GenericParameter { Type: GenericParameterType.Method, Position: 0 } })
+        {
+            if (generic.Parameters.Count == 1)
+            {
+                instruction.OpCode = OpCodes.Call;
+                instruction.Operand = module.ImportReference(Fix_GetData_MethodInfo);
+                return true;
+            }
+
+            if (generic.Parameters[1].ParameterType.FullName == "System.Int32"
+                && generic.Parameters[2].ParameterType.FullName == "System.Int32")
+            {
+                instruction.OpCode = OpCodes.Call;
+                instruction.Operand = module.ImportReference(Fix_GetDataRange_MethodInfo);
+                return true;
+            }
+        }
 
         switch (method.FullName)
         {
             case "System.Void Microsoft.Xna.Framework.Graphics.Texture2D::GetData<Microsoft.Xna.Framework.Color>(!!0[])":
+                instruction.OpCode = OpCodes.Call;
                 instruction.Operand = module.ImportReference(Fix_GetData_MethodInfo);
-                return true;//mark rewrite
+                return true;
+
+            case "System.Void Microsoft.Xna.Framework.Graphics.Texture2D::GetData<Microsoft.Xna.Framework.Color>(!!0[],System.Int32,System.Int32)":
+                instruction.OpCode = OpCodes.Call;
+                instruction.Operand = module.ImportReference(Fix_GetDataRange_MethodInfo);
+                return true;
+
             default:
-                return false;//no rewrite
+                return false;
         }
     }
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(Texture2D), nameof(Texture2D.CopyFromTexture))]
-    static bool FixCopyFromTexture(Texture2D __instance, Texture2D other)
+    private static bool FixCopyFromTexture(Texture2D __instance, Texture2D other)
     {
-        var srcTexture = other;
-        var dstTexture = __instance;
+        if (WidthField is null || HeightField is null
+            || SetActualWidth is null || SetActualHeight is null
+            || GetTexelWidth is null || SetTexelWidth is null || GetTexelHeight is null || SetTexelHeight is null)
+            return true;
 
-        //get data, android use size power two
-        Color[] dataInActualSize = new Color[other.ActualWidth * other.ActualHeight];
-        other.GetData(dataInActualSize);
+        int actualCount = checked(other.ActualWidth * other.ActualHeight);
+        Color[] scratch = CopyBuffers.Rent(actualCount);
+        try
+        {
+            other.GetData(scratch, 0, actualCount);
 
-        //set width, height
-        width_Field.SetValue(dstTexture, srcTexture.Width);
-        height_Field.SetValue(dstTexture, srcTexture.Height);
+            WidthField.SetValue(__instance, other.Width);
+            HeightField.SetValue(__instance, other.Height);
+            SetActualWidth(__instance, other.ActualWidth);
+            SetActualHeight(__instance, other.ActualHeight);
+            SetTexelWidth(__instance, GetTexelWidth(other));
+            SetTexelHeight(__instance, GetTexelHeight(other));
 
-        //set actual width, height
-        ActualWidth_Prop.SetValue(dstTexture, srcTexture.ActualWidth);
-        ActualHeight_Prop.SetValue(dstTexture, srcTexture.ActualHeight);
-
-        //set texel width, height
-        float texelWidth = (float)TexelWidth_Prop.GetValue(other);
-        TexelWidth_Prop.SetValue(dstTexture, texelWidth);
-
-        float texelHeight = (float)TexelHeight_Prop.GetValue(other);
-        TexelHeight_Prop.SetValue(dstTexture, texelHeight);
-
-        dstTexture.SetData(dataInActualSize);
-        //done Fix CopyFromTexture
+            __instance.SetData(scratch, 0, actualCount);
+        }
+        finally
+        {
+            CopyBuffers.Return(scratch);
+        }
 
         return false;
     }
-    static PropertyInfo TexelWidth_Prop = AccessTools.Property(typeof(Texture2D), "TexelWidth");
-    static PropertyInfo TexelHeight_Prop = AccessTools.Property(typeof(Texture2D), "TexelHeight");
-    static PropertyInfo ActualWidth_Prop = AccessTools.Property(typeof(Texture2D), "ActualWidth");
-    static PropertyInfo ActualHeight_Prop = AccessTools.Property(typeof(Texture2D), "ActualHeight");
-    static FieldInfo width_Field = AccessTools.Field(typeof(Texture2D), "width");
-    static FieldInfo height_Field = AccessTools.Field(typeof(Texture2D), "height");
+
     [HarmonyPrefix]
     [HarmonyPatch(typeof(Texture2D), "GetColorData")]
-    static bool Fix_GetColorData(ref Color[] __result, Texture2D __instance)
+    private static bool Fix_GetColorData(ref Color[] __result, Texture2D __instance)
     {
-        var texture = __instance;
-        switch (texture.Format)
+        if (__instance.Format == SurfaceFormat.Color)
         {
-            case SurfaceFormat.Color:
-                Color[] pixels = new Color[texture.ActualWidth * texture.ActualHeight];
-                texture.GetData(pixels);
-                //return value
-                __result = pixels;
-                //skip original method
-                return false;
+            Color[] pixels = new Color[checked(__instance.ActualWidth * __instance.ActualHeight)];
+            __instance.GetData(pixels);
+            __result = pixels;
+            return false;
         }
 
         return true;
     }
-
-
-
 }

@@ -223,8 +223,8 @@ internal class Program
         // get mods path
         bool? developerMode = null;
         string modsPath;
+        string? rawModsPath = null;
         {
-            string? rawModsPath = null;
 
             // get mods path from command line args
             int pathIndex = Array.LastIndexOf(args, "--mods-path") + 1;
@@ -249,7 +249,7 @@ internal class Program
 
             // normalize
             modsPath = !string.IsNullOrWhiteSpace(rawModsPath)
-                ? Path.Combine(Constants.GamePath, rawModsPath)
+                ? (Path.IsPathRooted(rawModsPath) ? rawModsPath : Path.Combine(Constants.GamePath, rawModsPath))
                 : Constants.DefaultModsPath;
         }
 
@@ -257,7 +257,8 @@ internal class Program
 #if SMAPI_FOR_ANDROID
         developerMode = true;
         writeToConsole = false;
-        modsPath = Path.Combine(EarlyConstants.ExternalFilesDir, "Mods");
+        if (string.IsNullOrWhiteSpace(rawModsPath))
+            modsPath = Path.Combine(EarlyConstants.ExternalFilesDir, "Mods");
         SCore core = new(modsPath, writeToConsole, developerMode);
         //before run game you should apply Harmony Patch
         AndroidPatcher.OnBeforeSCoreRun();

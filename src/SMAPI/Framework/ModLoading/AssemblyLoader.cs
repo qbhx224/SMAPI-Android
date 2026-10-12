@@ -165,6 +165,13 @@ internal class AssemblyLoader : IDisposable
 #if SMAPI_FOR_ANDROID
             if (mod.Warnings != ModWarning.BrokenCodeLoaded)
             {
+                List<string> compatRules = [];
+                if (StardewModdingAPI.Mobile.Compat.AndroidCompatRewriterPipeline.Rewrite(assembly.Definition, compatRules))
+                {
+                    changed = true;
+                    this.Monitor.Log($"      Applied Android compat rules [{string.Join(", ", compatRules)}] to {assembly.File.Name}.");
+                }
+
                 AndroidModFixManager.Instance.TryRewriteMod(assembly, out bool hasRewriteMod, out var err);
                 if (err != null)
                 {

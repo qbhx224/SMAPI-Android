@@ -1,36 +1,31 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Reflection;
-using System.Text;
-using System.Threading.Tasks;
+using HarmonyLib;
+using Microsoft.Xna.Framework;
+using Mono.Cecil;
 using StardewModdingAPI.Framework;
 using StardewModdingAPI.Internal;
+using StardewModdingAPI.Mobile.Compat;
 
 namespace StardewModdingAPI.Mobile;
+
 internal class AndroidModFixManager : IMobileFixRegistry
 {
-    class OnModLoadedCallbackList
-    {
-        List<Action<Assembly>> callbackList = new();
-        public void InvokeAll(Assembly asm)
-        {
-            foreach (var callback in this.callbackList)
-            {
-                callback.Invoke(asm);
-            }
-        }
+    private readonly object RegistryLock = new();
+    private readonly Dictionary<string, List<Action<Assembly>>> OnModLoadedRegistry = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<Action<AssemblyDefinition>>> OnRewriteModRegistry = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<OnPostfixModEntryDelegate>> OnPostModEntryRegistry = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Action<Harmony>> OnCorePatchedCallbacks = [];
+    private readonly Dictionary<IMobileFixPlugin, string> PluginDirectories = new();
+    private readonly Dictionary<Func<GameTime, bool>, AndroidGameLoopManager.OnGameUpdatingDelegate> GameUpdatingHandlerMap = new();
 
-        internal void AddCallback(Action<Assembly> callback)
-        {
-            this.callbackList.Add(callback);
-        }
-    }
-    Dictionary<string, OnModLoadedCallbackList> OnModLoadedRegistry = new();
-    public static AndroidModFixManager Instance { get; private set; }
+    private static readonly Dictionary<Action<MobileRenderStep>, SCore.OnRenderedStepDelegate> RenderStepHandlerMap = new();
+
+    public static AndroidModFixManager Instance { get; private set; } = null!;
     public IMonitor monitor;
-    AndroidModFixManager()
+
+    private AndroidModFixManager()
     {
         Instance = this;
         this.monitor = SCore.Instance.SMAPIMonitor;
@@ -40,135 +35,270 @@ internal class AndroidModFixManager : IMobileFixRegistry
     {
         Instance = new();
         AppDomain.CurrentDomain.AssemblyLoad += CurrentDomain_AssemblyLoad;
-
         return Instance;
     }
 
-    static void CurrentDomain_AssemblyLoad(object? sender, AssemblyLoadEventArgs args)
+    private static void CurrentDomain_AssemblyLoad(object? sender, AssemblyLoadEventArgs args)
     {
         Instance.OnAsmLoad(args.LoadedAssembly);
     }
-    public static Action<Assembly> OnModLoaded;
+
+    public static Action<Assembly>? OnModLoaded;
+
     private void OnAsmLoad(Assembly asm)
     {
         OnModLoaded?.Invoke(asm);
 
-        string name = asm.GetName().Name;
+        string? name = asm.GetName().Name;
+        if (string.IsNullOrEmpty(name))
+            return;
+
         string dllFileName = name + ".dll";
-        if (this.OnModLoadedRegistry.TryGetValue(dllFileName, out var cbList))
+        Action<Assembly>[]? callbacks;
+        lock (this.RegistryLock)
+        {
+            callbacks = this.OnModLoadedRegistry.TryGetValue(dllFileName, out List<Action<Assembly>>? list)
+                ? list.ToArray()
+                : null;
+        }
+
+        if (callbacks is null)
+            return;
+
+        foreach (Action<Assembly> callback in callbacks)
         {
             try
             {
-                cbList.InvokeAll(asm);
+                callback.Invoke(asm);
             }
             catch (Exception ex)
             {
-                var monitor = SCore.Instance.SMAPIMonitor;
-                monitor.Log(ex.ToString(), LogLevel.Error);
+                SCore.Instance.SMAPIMonitor.Log(ex.ToString(), LogLevel.Error);
             }
         }
     }
 
     public void RegisterOnModLoaded(string asmDllFileName, Action<Assembly> callback)
     {
-        //create new item
-        if (this.OnModLoadedRegistry.TryGetValue(asmDllFileName, out var cbList) is false)
+        ArgumentNullException.ThrowIfNull(callback);
+        lock (this.RegistryLock)
         {
-            cbList = new();
-            this.OnModLoadedRegistry.Add(asmDllFileName, cbList);
+            if (!this.OnModLoadedRegistry.TryGetValue(asmDllFileName, out List<Action<Assembly>>? list))
+            {
+                list = [];
+                this.OnModLoadedRegistry[asmDllFileName] = list;
+            }
+            list.Add(callback);
         }
-        //added
-        cbList.AddCallback(callback);
-
     }
 
-    //---- IMobileFixRegistry（供外部修复插件使用）----
-    int IMobileFixRegistry.ApiVersion => 1;
+    // ---- IMobileFixRegistry（ApiVersion = 2）----
+    int IMobileFixRegistry.ApiVersion => 2;
 
     IMonitor IMobileFixRegistry.Monitor => this.monitor;
 
     MobileRenderStep IMobileFixRegistry.CurrentRenderedStep => (MobileRenderStep)(int)SModHooks.CurrentRenderedStep;
-
-    // 外部插件的 Action<> 需桥接为内部委托类型；记录映射以便 remove 解绑同一实例
-    static readonly Dictionary<Action<MobileRenderStep>, SCore.OnRenderedStepDelegate> RenderStepHandlerMap = new();
 
     event Action<MobileRenderStep> IMobileFixRegistry.OnRenderedStep
     {
         add
         {
             SCore.OnRenderedStepDelegate handler = (step, spriteBatch, renderTarget) => value((MobileRenderStep)(int)step);
-            RenderStepHandlerMap[value] = handler;
+            lock (RenderStepHandlerMap)
+                RenderStepHandlerMap[value] = handler;
             SCore.OnRenderedStepEvent += handler;
         }
         remove
         {
-            if (RenderStepHandlerMap.Remove(value, out SCore.OnRenderedStepDelegate? handler))
+            SCore.OnRenderedStepDelegate? handler;
+            lock (RenderStepHandlerMap)
+                RenderStepHandlerMap.Remove(value, out handler);
+            if (handler is not null)
                 SCore.OnRenderedStepEvent -= handler;
         }
     }
 
     IMod? IMobileFixRegistry.GetMod(string uniqueId) => SCore.Instance.GetModRegistry().Get(uniqueId)?.Mod;
 
-    void IMobileFixRegistry.RegisterRewriteModAssemblyDef(string assemblyName, Action<Mono.Cecil.AssemblyDefinition> callback)
+    void IMobileFixRegistry.RegisterRewriteModAssemblyDef(string assemblyName, Action<AssemblyDefinition> callback)
         => this.RegisterRewriteModAssemblyDef(assemblyName, callback);
 
     void IMobileFixRegistry.RegisterOnPostModEntry(string asmFileName, Action<IMod> onPostModEntry)
         => this.RegisterOnPostModEntry(asmFileName, new OnPostfixModEntryDelegate(onPostModEntry));
 
-    //key: AssemblyName, value: callback
-    Dictionary<string, Action<Mono.Cecil.AssemblyDefinition>> OnRewriteModDictionary = new();
-    internal void RegisterRewriteModAssemblyDef(string v, Action<Mono.Cecil.AssemblyDefinition> callback)
+    Harmony IMobileFixRegistry.CreateHarmony(string pluginId)
     {
-        this.OnRewriteModDictionary.TryAdd(v, callback);
+        if (string.IsNullOrWhiteSpace(pluginId))
+            throw new ArgumentException("Plugin Harmony ID cannot be null or whitespace.", nameof(pluginId));
+        return new Harmony(pluginId);
     }
 
-    internal void TryRewriteMod(Framework.ModLoading.AssemblyParseResult assembly, out bool hasRewrite, out Exception exception)
+    void IMobileFixRegistry.RegisterOnCorePatched(Action<Harmony> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        lock (this.RegistryLock)
+            this.OnCorePatchedCallbacks.Add(callback);
+    }
+
+    void IMobileFixRegistry.RegisterOnGameUpdating(Func<GameTime, bool> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        AndroidGameLoopManager.OnGameUpdatingDelegate wrapped = time => callback(time);
+        lock (this.RegistryLock)
+            this.GameUpdatingHandlerMap[callback] = wrapped;
+        AndroidGameLoopManager.RegisterOnGameUpdating(wrapped);
+    }
+
+    void IMobileFixRegistry.UnregisterOnGameUpdating(Func<GameTime, bool> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        AndroidGameLoopManager.OnGameUpdatingDelegate? wrapped;
+        lock (this.RegistryLock)
+            this.GameUpdatingHandlerMap.Remove(callback, out wrapped);
+        if (wrapped is not null)
+            AndroidGameLoopManager.UnregisterOnGameUpdating(wrapped);
+    }
+
+    void IMobileFixRegistry.RegisterGlobalAssemblyRewriter(string ruleName, Func<AssemblyDefinition, bool> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        string safeName = string.IsNullOrWhiteSpace(ruleName) ? "PluginRule" : ruleName;
+        AndroidCompatRewriterPipeline.RegisterExternalRule(safeName, callback);
+    }
+
+    event Action<AndroidLifecycleEvent> IMobileFixRegistry.OnLifecycleChanged
+    {
+        add => AndroidLifecycleGuard.OnLifecycleChanged += value;
+        remove => AndroidLifecycleGuard.OnLifecycleChanged -= value;
+    }
+
+    string? IMobileFixRegistry.GetPluginDirectory(IMobileFixPlugin plugin)
+    {
+        ArgumentNullException.ThrowIfNull(plugin);
+        lock (this.RegistryLock)
+            return this.PluginDirectories.TryGetValue(plugin, out string? dir) ? dir : null;
+    }
+
+    internal void SetPluginDirectory(IMobileFixPlugin plugin, string directory)
+    {
+        lock (this.RegistryLock)
+            this.PluginDirectories[plugin] = directory;
+    }
+
+    internal void OnCorePatched(Harmony coreHarmony)
+    {
+        Action<Harmony>[] callbacks;
+        lock (this.RegistryLock)
+            callbacks = this.OnCorePatchedCallbacks.ToArray();
+
+        foreach (Action<Harmony> callback in callbacks)
+        {
+            try
+            {
+                callback(coreHarmony);
+            }
+            catch (Exception ex)
+            {
+                this.monitor.Log($"Mod fix plugin OnCorePatched error: {ex.GetLogSummary()}", LogLevel.Error);
+            }
+        }
+    }
+
+    internal void RegisterRewriteModAssemblyDef(string assemblyName, Action<AssemblyDefinition> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        lock (this.RegistryLock)
+        {
+            if (!this.OnRewriteModRegistry.TryGetValue(assemblyName, out List<Action<AssemblyDefinition>>? list))
+            {
+                list = [];
+                this.OnRewriteModRegistry[assemblyName] = list;
+            }
+            list.Add(callback);
+        }
+    }
+
+    internal void TryRewriteMod(Framework.ModLoading.AssemblyParseResult assembly, out bool hasRewrite, out Exception? exception)
     {
         string assemblyName = assembly.Definition.Name.Name;
         hasRewrite = false;
         exception = null;
 
-        if (this.OnRewriteModDictionary.TryGetValue(assemblyName, out var callback))
+        Action<AssemblyDefinition>[]? callbacks;
+        lock (this.RegistryLock)
         {
-            var monitor = SCore.Instance.SMAPIMonitor;
-            this.OnRewriteModDictionary.Remove(assemblyName);
+            callbacks = this.OnRewriteModRegistry.TryGetValue(assemblyName, out List<Action<AssemblyDefinition>>? list)
+                ? list.ToArray()
+                : null;
+        }
 
-            monitor.Log("Try ModFixManager rewrite mod: " + assembly.Definition.Name);
+        if (callbacks is null || callbacks.Length == 0)
+            return;
+
+        IMonitor mon = SCore.Instance.SMAPIMonitor;
+        mon.Log($"Try ModFixManager rewrite mod: {assembly.Definition.Name} ({callbacks.Length} handler(s))");
+        foreach (Action<AssemblyDefinition> callback in callbacks)
+        {
             try
             {
                 callback.Invoke(assembly.Definition);
                 hasRewrite = true;
-                monitor.Log("Done rewrite mod: " + assembly.Definition.Name);
             }
             catch (Exception ex)
             {
-                monitor.Log(ex.ToString(), LogLevel.Error);
+                mon.Log(ex.ToString(), LogLevel.Error);
                 exception = ex;
             }
         }
+
+        if (hasRewrite && exception is null)
+            mon.Log("Done rewrite mod: " + assembly.Definition.Name);
     }
 
     internal delegate void OnPostfixModEntryDelegate(IMod mod);
-    static Dictionary<string, OnPostfixModEntryDelegate> EventOnPostfixModEntry = new();
+
     internal void RegisterOnPostModEntry(string asmFileName, OnPostfixModEntryDelegate onPostModEntry)
     {
-        EventOnPostfixModEntry[asmFileName] = onPostModEntry;
+        ArgumentNullException.ThrowIfNull(onPostModEntry);
+        lock (this.RegistryLock)
+        {
+            if (!this.OnPostModEntryRegistry.TryGetValue(asmFileName, out List<OnPostfixModEntryDelegate>? list))
+            {
+                list = [];
+                this.OnPostModEntryRegistry[asmFileName] = list;
+            }
+            list.Add(onPostModEntry);
+        }
     }
 
     internal void OnPostfixModEntry(IMod mod)
     {
-        try
+        string? name = mod.GetType().Assembly.GetName().Name;
+        if (string.IsNullOrEmpty(name))
+            return;
+
+        string asmFileName = name + ".dll";
+        OnPostfixModEntryDelegate[]? callbacks;
+        lock (this.RegistryLock)
         {
-            string asmFileName = new AssemblyName(mod.GetType().Assembly.FullName).Name + ".dll";
-            if (EventOnPostfixModEntry.TryGetValue(asmFileName, out var callback))
+            callbacks = this.OnPostModEntryRegistry.TryGetValue(asmFileName, out List<OnPostfixModEntryDelegate>? list)
+                ? list.ToArray()
+                : null;
+        }
+
+        if (callbacks is null)
+            return;
+
+        foreach (OnPostfixModEntryDelegate callback in callbacks)
+        {
+            try
             {
                 callback(mod);
             }
-        }
-        catch (Exception ex)
-        {
-            var monitor = SCore.Instance.SMAPIMonitor;
-            monitor.Log(ex.GetLogSummary(), LogLevel.Error);
+            catch (Exception ex)
+            {
+                SCore.Instance.SMAPIMonitor.Log(ex.GetLogSummary(), LogLevel.Error);
+            }
         }
     }
 }

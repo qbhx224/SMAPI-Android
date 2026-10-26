@@ -110,19 +110,9 @@ internal sealed class SInputState : InputState
             pressedButtons.Clear();
             SInputState.FillPressedButtons(pressedButtons, keyboard, mouse, controller);
 
-            // Binding Back button to Escape
-            {
-                HashSet<SButton> keyboardButtons = new();
-                keyboard.FillPressedButtons(keyboardButtons);
-                foreach (var btn in keyboardButtons)
-                {
-                    if (btn == SButton.Back)
-                    {
-                        this.OverrideButton(SButton.Escape, true);
-                        break;
-                    }
-                }
-            }
+            // Binding Back button to Escape (zero allocation: pressedButtons already includes keyboard keys)
+            if (pressedButtons.Contains(SButton.Back))
+                this.OverrideButton(SButton.Escape, true);
 
             // apply overrides
             if (this.CustomPressedKeys.Count > 0 || this.CustomReleasedKeys.Count > 0)

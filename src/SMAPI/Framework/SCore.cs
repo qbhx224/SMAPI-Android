@@ -282,6 +282,19 @@ internal class SCore : IDisposable
             // override game
             this.Multiplayer = new SMultiplayer(this.Monitor, this.EventManager, this.Toolkit.JsonHelper, this.ModRegistry, this.OnModMessageReceived, this.Settings.LogNetworkTraffic);
             SGame.CreateContentManagerImpl = this.CreateContentManager; // must be static since the game accesses it before the SGame constructor is called
+#if SMAPI_FOR_ANDROID
+            // Ensure MonoGame uses its dedicated game thread instead of blocking on Android's UI Looper
+            // (where 120-240Hz touch events and overlay ticks would otherwise contend directly with rendering).
+            if (SMAPIActivityTool.MainActivity is AndroidGameActivity gameActivity)
+            {
+                if (gameActivity.RenderOnUIThread)
+                {
+                    gameActivity.RenderOnUIThread = false;
+                    this.Monitor.Log("Switched AndroidGameActivity.RenderOnUIThread -> false (dedicated game thread enabled).");
+                }
+                StardewModdingAPI.Mobile.Runtime.AndroidFrameTelemetry.RecordStartupRuntime(gameActivity.RenderOnUIThread);
+            }
+#endif
             this.Game = new SGameRunner(
                 monitor: this.Monitor,
                 reflection: this.Reflection,
@@ -343,6 +356,12 @@ internal class SCore : IDisposable
             var activity = SMAPIActivityTool.MainActivity;
             var gameView = GameRunner.instance.Services.GetService<View>();
             activity.SetContentView(gameView);
+
+            // Prepare MonoGameAndroidGameView before Game.Run() so the worker loop transitions cleanly
+            // into Resuming_UIThread and executes DoInitialize/DoUpdate/DoDraw on the dedicated game thread.
+            gameView?.GetType()
+                .GetMethod("Resume", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null)
+                ?.Invoke(gameView, null);
 
             Console.WriteLine("try Game.Run()");
             this.IsGameRunning = true;

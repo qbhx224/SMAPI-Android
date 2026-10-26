@@ -177,11 +177,13 @@ internal class Monitor : IMonitor
         // generate message
         string prefix = this.GenerateMessagePrefix(source, level);
         string fullMessage = $"{prefix} {message}";
-        string consoleMessage = this.ShowFullStampInConsole ? fullMessage : $"[{source}] {message}";
 
         // write to console
         if (this.WriteToConsole && (this.ShowTraceInConsole || level != ConsoleLogLevel.Trace || Monitor.ForceVerboseLoggingForAll || Monitor.ForceVerboseLogging.Contains(this.ModId)))
+        {
+            string consoleMessage = this.ShowFullStampInConsole ? fullMessage : $"[{source}] {message}";
             this.ConsoleWriter.WriteLine(consoleMessage, level);
+        }
 
         // write to log file
         this.LogFile.WriteLine(fullMessage);

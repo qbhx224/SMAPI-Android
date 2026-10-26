@@ -188,6 +188,7 @@ internal class LogManager : IDisposable
     {
         try
         {
+            this.LogFile.Flush();
             File.WriteAllText(Constants.FatalCrashMarker, string.Empty);
             File.Copy(this.LogFile.Path, Constants.FatalCrashLog, overwrite: true);
         }

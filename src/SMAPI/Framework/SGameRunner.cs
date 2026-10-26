@@ -61,6 +61,12 @@ internal class SGameRunner : GameRunner
     /// <summary>Raised after an instance finishes a draw loop.</summary>
     private readonly Action<RenderTarget2D> OnPlayerInstanceRendered;
 
+    /// <summary>Cached delegate for <see cref="RunBaseUpdate"/> to avoid per-frame closure allocations.</summary>
+    private readonly Action RunBaseUpdateDelegate;
+
+    /// <summary>The <see cref="GameTime"/> for the active <see cref="Update"/> tick.</summary>
+    private GameTime? CurrentUpdateGameTime;
+
 
     /*********
     ** Public methods
@@ -105,6 +111,7 @@ internal class SGameRunner : GameRunner
         this.OnPlayerInstanceUpdating = onPlayerInstanceUpdating;
         this.OnPlayerInstanceRendered = onPlayerInstanceRendered;
         this.OnGameExiting = onGameExiting;
+        this.RunBaseUpdateDelegate = this.RunBaseUpdate;
     }
 
     /// <summary>Create a game instance for a local player.</summary>
@@ -178,19 +185,26 @@ internal class SGameRunner : GameRunner
     /// <param name="gameTime">A snapshot of the game timing state.</param>
     protected override void Update(GameTime gameTime)
     {
-        this.OnGameUpdating(gameTime, () =>
+#if SMAPI_FOR_ANDROID
+        long startTicks = StardewModdingAPI.Mobile.Runtime.AndroidFrameTelemetry.BeginTiming();
+#endif
+        this.CurrentUpdateGameTime = gameTime;
+        this.OnGameUpdating(gameTime, this.RunBaseUpdateDelegate);
+#if SMAPI_FOR_ANDROID
+        StardewModdingAPI.Mobile.Runtime.AndroidFrameTelemetry.EndUpdate(startTicks);
+#endif
+    }
+
+    private void RunBaseUpdate()
+    {
+        try
         {
-            try
-            {
-                base.Update(gameTime);
-                //this.Update_Debug(gameTime);
-            }
-            catch (Exception err)
-            {
-                Console.WriteLine("error on SGameRuuner.Update: " + err);
-            }
+            base.Update(this.CurrentUpdateGameTime!);
         }
-        );
+        catch (Exception err)
+        {
+            Console.WriteLine("error on SGameRuuner.Update: " + err);
+        }
     }
     void Update_Debug(GameTime gameTime)
     {
@@ -353,6 +367,7 @@ internal class SGameRunner : GameRunner
     public static event Action<GameTime>? _EventOnDraw;
     protected override void Draw(GameTime time)
     {
+        long startTicks = StardewModdingAPI.Mobile.Runtime.AndroidFrameTelemetry.BeginTiming();
         base.Draw(time);
 
         try
@@ -363,6 +378,10 @@ internal class SGameRunner : GameRunner
         {
             Console.WriteLine(ex);
             this.Monitor.Log(ex.GetLogSummary(), LogLevel.Error);
+        }
+        finally
+        {
+            StardewModdingAPI.Mobile.Runtime.AndroidFrameTelemetry.EndDraw(startTicks);
         }
     }
 

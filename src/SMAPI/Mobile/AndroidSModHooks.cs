@@ -87,16 +87,17 @@ internal static class AndroidSModHooks
             }
         }
 
-        //process task background thread
-        lock (listTaskOnThreadBackground)
+        //process task background thread (lock-free fast path when no background tasks are active)
+        if (Volatile.Read(ref backgroundTaskCount) > 0)
         {
-            if (listTaskOnThreadBackground.Count > 0)
+            lock (listTaskOnThreadBackground)
             {
-                int removeCount = listTaskOnThreadBackground.RemoveAll(task => task.IsCompleted);
-            }
-            if (listTaskOnThreadBackground.Count > 0)
-            {
-                markSkipGameUpdating = true;
+                if (listTaskOnThreadBackground.Count > 0)
+                    listTaskOnThreadBackground.RemoveAll(task => task.IsCompleted);
+
+                Volatile.Write(ref backgroundTaskCount, listTaskOnThreadBackground.Count);
+                if (listTaskOnThreadBackground.Count > 0)
+                    markSkipGameUpdating = true;
             }
         }
 
@@ -113,6 +114,7 @@ internal static class AndroidSModHooks
         }
     }
     static List<Task> listTaskOnThreadBackground = new();
+    static int backgroundTaskCount;
     static ConcurrentQueue<TaskOnMainThread> queueTaskNeedToStartOnMainThread = new();
 
     internal static Task AddTaskRunOnMainThread(Action callback, string name)
@@ -163,6 +165,7 @@ internal static class AndroidSModHooks
         lock (listTaskOnThreadBackground)
         {
             listTaskOnThreadBackground.Add(currentModHookTask);
+            Volatile.Write(ref backgroundTaskCount, listTaskOnThreadBackground.Count);
         }
 
         //ready

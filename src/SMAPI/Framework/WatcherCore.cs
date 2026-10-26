@@ -79,7 +79,6 @@ internal class WatcherCore
             this.WindowSizeWatcher,
             this.TimeWatcher,
             this.ActiveMenuWatcher,
-            this.LocationsWatcher,
             this.LocaleWatcher
         ]);
     }

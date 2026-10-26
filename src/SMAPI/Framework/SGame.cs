@@ -77,6 +77,12 @@ internal class SGame : Game1
     /// <summary>Raised after the instance finishes a draw loop.</summary>
     private readonly Action<RenderTarget2D> OnRendered;
 
+    /// <summary>Cached delegate for <see cref="RunBaseUpdate"/> to avoid per-frame closure allocations.</summary>
+    private readonly Action RunBaseUpdateDelegate;
+
+    /// <summary>The <see cref="GameTime"/> for the active <see cref="Update"/> tick.</summary>
+    private GameTime? CurrentUpdateGameTime;
+
 
     /*********
     ** Accessors
@@ -167,6 +173,7 @@ internal class SGame : Game1
         this.OnContentLoaded = onContentLoaded;
         this.OnLoadStageChanged = onLoadStageChanged;
         this.OnRendered = onRendered;
+        this.RunBaseUpdateDelegate = this.RunBaseUpdate;
     }
 
     /// <summary>Get the current input state for a button.</summary>
@@ -302,13 +309,19 @@ internal class SGame : Game1
         // update
         try
         {
-            this.OnUpdating(this, gameTime, () => base.Update(gameTime));
+            this.CurrentUpdateGameTime = gameTime;
+            this.OnUpdating(this, gameTime, this.RunBaseUpdateDelegate);
             this.PlayerId = Game1.player?.UniqueMultiplayerID;
         }
         finally
         {
             this.IsFirstTick = false;
         }
+    }
+
+    private void RunBaseUpdate()
+    {
+        base.Update(this.CurrentUpdateGameTime!);
     }
 
     /// <summary>The method called to draw everything to the screen.</summary>

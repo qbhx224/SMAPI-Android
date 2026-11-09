@@ -224,7 +224,14 @@ internal sealed class ModContentManager : BaseContentManager
     [SuppressMessage("Style", "IDE0060:Remove unused parameter", Justification = "The 'forRawData' parameter is only added for mods which may intercept this method.")]
     private IRawTextureData LoadRawImageData(FileInfo file, bool forRawData)
     {
-        // load raw data
+#if SMAPI_FOR_ANDROID
+        // Fast single-pass native SIMD decode via SKCodec directly into XNA Color[] (RGBA8888 premultiplied),
+        // eliminating intermediate SKBitmap + SKColor[] + SKPMColor[] managed copies (~66% less image-load GC).
+        if (TryDecodePremultipliedDirect(file.FullName, out int directWidth, out int directHeight, out Color[]? directPixels))
+            return new RawTextureData(directWidth, directHeight, directPixels!);
+#endif
+
+        // Fallback path: standard SkiaSharp bitmap decode
         int width;
         int height;
         SKPMColor[] rawPixels;
@@ -252,6 +259,53 @@ internal sealed class ModContentManager : BaseContentManager
 
         return new RawTextureData(width, height, pixels);
     }
+
+#if SMAPI_FOR_ANDROID
+    private static unsafe bool TryDecodePremultipliedDirect(string filePath, out int width, out int height, out Color[]? pixels)
+    {
+        width = 0;
+        height = 0;
+        pixels = null;
+
+        try
+        {
+            using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 32768);
+            using SKCodec? codec = SKCodec.Create(stream);
+            if (codec is null)
+                return false;
+
+            SKImageInfo srcInfo = codec.Info;
+            if (srcInfo.Width <= 0 || srcInfo.Height <= 0)
+                return false;
+
+            long pixelCount = (long)srcInfo.Width * srcInfo.Height;
+            if (pixelCount <= 0 || pixelCount > 64L * 1024 * 1024)
+                return false;
+
+            SKImageInfo dstInfo = new(srcInfo.Width, srcInfo.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
+            Color[] buffer = GC.AllocateUninitializedArray<Color>((int)pixelCount);
+
+            fixed (Color* ptr = buffer)
+            {
+                SKCodecResult result = codec.GetPixels(dstInfo, (IntPtr)ptr);
+                if (result is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+                    return false;
+            }
+
+            width = srcInfo.Width;
+            height = srcInfo.Height;
+            pixels = buffer;
+            return true;
+        }
+        catch
+        {
+            width = 0;
+            height = 0;
+            pixels = null;
+            return false;
+        }
+    }
+#endif
 
     /// <summary>Load an unpacked image file (<c>.tbin</c> or <c>.tmx</c>).</summary>
     /// <typeparam name="T">The type of asset to load.</typeparam>

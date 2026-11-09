@@ -28,6 +28,7 @@ internal static class AndroidCompatRewriterPipeline
 {
     private static readonly IAndroidAssemblyRewriterRule[] BuiltInRules =
     [
+        new AndroidAssemblyRefRepairRule(),
         new AndroidVisibilityCompatRule(),
         new AndroidFieldAliasRule(),
         new MinigameScaleContractRule(),
@@ -45,6 +46,22 @@ internal static class AndroidCompatRewriterPipeline
         lock (ExternalRuleLock)
             NamedExternalRules.Add((ruleName, rule));
         ExternalRules.Add(rule);
+    }
+
+    /// <summary>Get a deterministic signature of all active built-in and external rules for rewrite cache keying.</summary>
+    internal static string GetRulesSignature()
+    {
+        List<string> names = new(BuiltInRules.Length + 4);
+        for (int i = 0; i < BuiltInRules.Length; i++)
+            names.Add(BuiltInRules[i].Name);
+
+        lock (ExternalRuleLock)
+        {
+            for (int i = 0; i < NamedExternalRules.Count; i++)
+                names.Add("ext:" + NamedExternalRules[i].Name);
+        }
+
+        return string.Join("|", names);
     }
 
     /// <summary>Apply all eligible compatibility rules to a mod assembly.</summary>
@@ -98,6 +115,50 @@ internal static class AndroidCompatRewriterPipeline
     {
         return name is "0Harmony" or "StardewModdingAPI" or "StardewValley" or "Stardew Valley" or "MonoGame.Framework"
             || name.StartsWith("System.", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Repairs stale/PC assembly reference metadata (e.g., PC "Stardew Valley" space-named refs or mismatched
+    /// public-key-token / version pins on core Android game assemblies) so older PC mods bind cleanly on Android.
+    /// </summary>
+    private sealed class AndroidAssemblyRefRepairRule : IAndroidAssemblyRewriterRule
+    {
+        private static readonly Version GameAssemblyVersion = typeof(StardewValley.Game1).Assembly.GetName().Version ?? new Version(1, 6, 0, 0);
+        private static readonly Version GameDataVersion = typeof(StardewValley.GameData.AudioCueData).Assembly.GetName().Version ?? new Version(1, 6, 0, 0);
+
+        public string Name => "AssemblyRefRepair";
+
+        public bool Rewrite(AssemblyDefinition assembly)
+        {
+            bool changed = false;
+            Collection<AssemblyNameReference> refs = assembly.MainModule.AssemblyReferences;
+
+            for (int i = 0; i < refs.Count; i++)
+            {
+                AssemblyNameReference r = refs[i];
+                if (r.Name == "Stardew Valley")
+                {
+                    r.Name = "StardewValley";
+                    r.PublicKeyToken = Array.Empty<byte>();
+                    r.Version = GameAssemblyVersion;
+                    changed = true;
+                }
+                else if (r.Name == "StardewValley" && r.PublicKeyToken is { Length: > 0 })
+                {
+                    r.PublicKeyToken = Array.Empty<byte>();
+                    r.Version = GameAssemblyVersion;
+                    changed = true;
+                }
+                else if (r.Name == "StardewValley.GameData" && r.PublicKeyToken is { Length: > 0 })
+                {
+                    r.PublicKeyToken = Array.Empty<byte>();
+                    r.Version = GameDataVersion;
+                    changed = true;
+                }
+            }
+
+            return changed;
+        }
     }
 
     /// <summary>

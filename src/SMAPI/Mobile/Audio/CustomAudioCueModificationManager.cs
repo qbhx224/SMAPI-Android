@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
@@ -14,6 +15,7 @@ using StardewModdingAPI.Mobile.Facade;
 using StardewValley;
 using StardewValley.Audio;
 using StardewValley.Extensions;
+using StardewValley.GameData;
 
 namespace StardewModdingAPI.Mobile.Audio;
 
@@ -26,8 +28,35 @@ internal class CustomAudioCueModificationManager : AudioCueModificationManager
         Loading,
         Loaded,
     }
-    public static CustomAudioCueModificationManager Instance { get; private set; }
-    IMonitor monitor;
+
+    private readonly struct PreparedTrack
+    {
+        public string FilePath { get; }
+        public bool IsStreamedVorbis { get; }
+        public bool IsVorbisPcm { get; }
+        public DecodedPcmAudio DecodedPcm { get; }
+        public Exception? Error { get; }
+
+        public PreparedTrack(string filePath, bool isStreamedVorbis, bool isVorbisPcm, DecodedPcmAudio decodedPcm, Exception? error)
+        {
+            this.FilePath = filePath;
+            this.IsStreamedVorbis = isStreamedVorbis;
+            this.IsVorbisPcm = isVorbisPcm;
+            this.DecodedPcm = decodedPcm;
+            this.Error = error;
+        }
+    }
+
+    public static CustomAudioCueModificationManager Instance { get; private set; } = null!;
+    private readonly IMonitor monitor;
+
+    public LoadStage loadStage = LoadStage.None;
+    private readonly ConcurrentDictionary<string, CueDefinition> cueLoadedDict = new();
+    private int pendingCueCount;
+    private int completedCueCount;
+    private int activeBatchId;
+    private int overlayActive;
+
     public CustomAudioCueModificationManager()
     {
         Instance = this;
@@ -36,15 +65,13 @@ internal class CustomAudioCueModificationManager : AudioCueModificationManager
 
     [HarmonyPrefix]
     [HarmonyPatch(typeof(AudioCueModificationManager), nameof(OnStartup))]
-    static bool Prefix_OnStartup()
+    private static bool Prefix_OnStartup()
     {
         Instance.MyStartUp();
         return false;
     }
 
-    public LoadStage loadStage = LoadStage.None;
-
-    void MyStartUp()
+    private void MyStartUp()
     {
         this.monitor.Log("Starting load cueModificationData...");
         this.cueModificationData = DataLoader.AudioChanges(Game1.content);
@@ -56,123 +83,237 @@ internal class CustomAudioCueModificationManager : AudioCueModificationManager
         try
         {
             if (this.cueModificationData.Count == 0)
-                return;
-
-            //starting
-            this.loadStage = LoadStage.Loading;
-            AndroidModLoaderManager.StartLoggerToScreen();
-            AndroidGameLoopManager.RegisterOnGameUpdating(this.OnGameUpdating);
-
-            foreach (string key in this.cueModificationData.Keys)
             {
-                var item = this.cueModificationData[key];
-                //TODO
-                AndroidSModHooks.AddTaskRunOnMainThread(() =>
-                {
-                    this.ApplyCueModification(key);
-                }, $"Apply CueModify key: {key}, filePath[0]: {item.FilePaths.FirstOrDefault()}");
+                this.loadStage = LoadStage.Loaded;
+                return;
             }
 
+            this.loadStage = LoadStage.Loading;
+            int batchId = Interlocked.Increment(ref this.activeBatchId);
+            KeyValuePair<string, AudioCueData>[] entries = this.cueModificationData.ToArray();
+            Volatile.Write(ref this.pendingCueCount, entries.Length);
+            Volatile.Write(ref this.completedCueCount, 0);
+
+            if (Interlocked.CompareExchange(ref this.overlayActive, 1, 0) == 0)
+            {
+                AndroidModLoaderManager.StartLoggerToScreen();
+                AndroidGameLoopManager.RegisterOnGameUpdating(this.OnGameUpdating);
+            }
+
+            // Prepare PCM off the game thread with bounded parallelism, then submit only fast OpenAL uploads to the game thread.
+            Task.Run(() => this.PrepareAndEnqueueAll(entries, batchId));
         }
         catch (Exception ex)
         {
             this.monitor.Log(ex.GetLogSummary(), LogLevel.Error);
         }
     }
-    bool OnGameUpdating(GameTime time)
-    {
-        bool isLoaded = this.cueLoadedDict.Count == this.cueModificationData.Count;
-        if (isLoaded)
-        {
-            AndroidGameLoopManager.UnregisterOnGameUpdating(this.OnGameUpdating);
-            AndroidModLoaderManager.StopLoggerToScreen();
 
+    private void PrepareAndEnqueueAll(KeyValuePair<string, AudioCueData>[] entries, int batchId)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        int cacheHits = 0;
+        int decodedCount = 0;
+        int streamedCount = 0;
+        int maxWorkers = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+
+        try
+        {
+            Parallel.ForEach(
+                entries,
+                new ParallelOptions { MaxDegreeOfParallelism = maxWorkers },
+                entry =>
+                {
+                    if (Volatile.Read(ref this.activeBatchId) != batchId)
+                        return;
+
+                    string key = entry.Key;
+                    AudioCueData data = entry.Value;
+                    PreparedTrack[]? preparedTracks = null;
+
+                    if (data.FilePaths is { Count: > 0 })
+                    {
+                        preparedTracks = new PreparedTrack[data.FilePaths.Count];
+                        for (int i = 0; i < data.FilePaths.Count; i++)
+                        {
+                            string filePath = this.GetFilePath(data.FilePaths[i]);
+                            bool vorbis = Path.GetExtension(filePath).EqualsIgnoreCase(".ogg");
+                            if (vorbis && !data.StreamedVorbis)
+                            {
+                                try
+                                {
+                                    DecodedPcmAudio pcm = AudioPcmCache.LoadOrDecodeVorbis(filePath, out bool hit);
+                                    if (hit)
+                                        Interlocked.Increment(ref cacheHits);
+                                    else
+                                        Interlocked.Increment(ref decodedCount);
+
+                                    preparedTracks[i] = new PreparedTrack(filePath, isStreamedVorbis: false, isVorbisPcm: true, pcm, error: null);
+                                }
+                                catch (Exception ex)
+                                {
+                                    preparedTracks[i] = new PreparedTrack(filePath, isStreamedVorbis: false, isVorbisPcm: true, default, ex);
+                                }
+                            }
+                            else
+                            {
+                                bool streamed = vorbis && data.StreamedVorbis;
+                                if (streamed)
+                                    Interlocked.Increment(ref streamedCount);
+                                preparedTracks[i] = new PreparedTrack(filePath, isStreamedVorbis: streamed, isVorbisPcm: false, default, error: null);
+                            }
+                        }
+                    }
+
+                    PreparedTrack[]? capturedTracks = preparedTracks;
+                    AndroidSModHooks.AddTaskRunOnMainThread(() =>
+                    {
+                        try
+                        {
+                            if (Volatile.Read(ref this.activeBatchId) == batchId)
+                                this.CommitCueOnGameThread(key, data, capturedTracks);
+                        }
+                        finally
+                        {
+                            if (Volatile.Read(ref this.activeBatchId) == batchId)
+                                Interlocked.Increment(ref this.completedCueCount);
+                        }
+                    }, $"Apply CueModify key: {key}");
+                }
+            );
+        }
+        catch (Exception ex)
+        {
+            this.monitor.Log($"Background audio preparation failed: {ex.GetLogSummary()}", LogLevel.Error);
+            if (Volatile.Read(ref this.activeBatchId) == batchId)
+                Volatile.Write(ref this.completedCueCount, entries.Length);
+        }
+        finally
+        {
+            sw.Stop();
+            this.monitor.Log(
+                $"[AudioPcmCache] Prepared {entries.Length} audio cue(s) off game thread in {sw.ElapsedMilliseconds}ms " +
+                $"(cacheHits={cacheHits}, decoded={decodedCount}, streamed={streamedCount}, workers={maxWorkers})."
+            );
+        }
+    }
+
+    private bool OnGameUpdating(GameTime time)
+    {
+        if (Volatile.Read(ref this.completedCueCount) >= Volatile.Read(ref this.pendingCueCount))
+        {
+            this.loadStage = LoadStage.Loaded;
+            if (Interlocked.Exchange(ref this.overlayActive, 0) == 1)
+            {
+                AndroidGameLoopManager.UnregisterOnGameUpdating(this.OnGameUpdating);
+                AndroidModLoaderManager.StopLoggerToScreen();
+            }
             return false;
         }
 
         return true;
     }
 
-    ConcurrentDictionary<string, CueDefinition> cueLoadedDict = new();
-
     public override void ApplyCueModification(string key)
+    {
+        if (!this.cueModificationData.TryGetValue(key, out AudioCueData? data))
+            return;
+
+        PreparedTrack[]? tracks = null;
+        if (data.FilePaths is { Count: > 0 })
+        {
+            tracks = new PreparedTrack[data.FilePaths.Count];
+            for (int i = 0; i < data.FilePaths.Count; i++)
+            {
+                string filePath = this.GetFilePath(data.FilePaths[i]);
+                bool vorbis = Path.GetExtension(filePath).EqualsIgnoreCase(".ogg");
+                if (vorbis && !data.StreamedVorbis)
+                {
+                    try
+                    {
+                        DecodedPcmAudio pcm = AudioPcmCache.LoadOrDecodeVorbis(filePath, out _);
+                        tracks[i] = new PreparedTrack(filePath, isStreamedVorbis: false, isVorbisPcm: true, pcm, error: null);
+                    }
+                    catch (Exception ex)
+                    {
+                        tracks[i] = new PreparedTrack(filePath, isStreamedVorbis: false, isVorbisPcm: true, default, ex);
+                    }
+                }
+                else
+                {
+                    tracks[i] = new PreparedTrack(filePath, isStreamedVorbis: vorbis && data.StreamedVorbis, isVorbisPcm: false, default, error: null);
+                }
+            }
+        }
+
+        this.CommitCueOnGameThread(key, data, tracks);
+    }
+
+    private void CommitCueOnGameThread(string key, AudioCueData modificationData, PreparedTrack[]? preparedTracks)
     {
         try
         {
-            var cueModificationData = this.cueModificationData;
-            if (!cueModificationData.TryGetValue(key, out var modification_data))
-            {
+            bool isModification = false;
+            int categoryIndex = Game1.audioEngine.IAudioEngine_GetCategoryIndex("Default");
+            SoundBankWrapper? soundBankWrapper = Game1.soundBank as SoundBankWrapper;
+            if (soundBankWrapper is null)
                 return;
-            }
 
-            bool is_modification = false;
-            int category_index = Game1.audioEngine.IAudioEngine_GetCategoryIndex("Default");
-            CueDefinition cue_definition;
-            var soundBankWrapper = Game1.soundBank as SoundBankWrapper;
-            var soundBank = soundBankWrapper.GetSoundBank();
+            SoundBank soundBank = soundBankWrapper.GetSoundBank();
+            CueDefinition cueDefinition;
 
-            if (soundBank.Exists(modification_data.Id))
+            if (soundBank.Exists(modificationData.Id))
             {
-                cue_definition = soundBank.GetCueDefinition(modification_data.Id);
-                is_modification = true;
+                cueDefinition = soundBank.GetCueDefinition(modificationData.Id);
+                isModification = true;
             }
             else
             {
-                cue_definition = new CueDefinition();
-                cue_definition.name = modification_data.Id;
+                cueDefinition = new CueDefinition { name = modificationData.Id };
             }
-            if (modification_data.Category != null)
+
+            if (modificationData.Category != null)
+                categoryIndex = Game1.audioEngine.IAudioEngine_GetCategoryIndex(modificationData.Category);
+
+            if (preparedTracks is { Length: > 0 })
             {
-                category_index = Game1.audioEngine.IAudioEngine_GetCategoryIndex(modification_data.Category);
-            }
-            if (modification_data.FilePaths != null)
-            {
-                SoundEffect[] effects = new SoundEffect[modification_data.FilePaths.Count];
-                for (int i = 0; i < modification_data.FilePaths.Count; i++)
+                SoundEffect[] effects = new SoundEffect[preparedTracks.Length];
+                int validCount = 0;
+
+                for (int i = 0; i < preparedTracks.Length; i++)
                 {
-                    string file_path = this.GetFilePath(modification_data.FilePaths[i]);
-                    bool vorbis = Path.GetExtension(file_path).EqualsIgnoreCase(".ogg");
-                    int invalid_sounds = 0;
+                    PreparedTrack track = preparedTracks[i];
                     try
                     {
-                        SoundEffect sound_effect;
-                        //.ogg file & streaming
-                        if (vorbis && modification_data.StreamedVorbis)
-                        {
-                            sound_effect = OggStreamSoundEffect.CreateOggStreamFromFileName(file_path);
-                        }
-                        //.ogg file
-                        else if (vorbis)
-                        {
-                            sound_effect = SoundEffectVorbis.CreateFromFilePath(file_path);
-                        }
-                        //general file such as .wav
-                        else
-                        {
-                            sound_effect = SoundEffect.FromFile(file_path);
-                        }
+                        if (track.Error != null)
+                            throw track.Error;
 
-                        effects[i - invalid_sounds] = sound_effect;
+                        SoundEffect soundEffect;
+                        if (track.IsStreamedVorbis)
+                            soundEffect = OggStreamSoundEffect.CreateOggStreamFromFileName(track.FilePath);
+                        else if (track.IsVorbisPcm)
+                            soundEffect = SoundEffectVorbis.CreateFromDecodedPcm(track.DecodedPcm);
+                        else
+                            soundEffect = SoundEffect.FromFile(track.FilePath);
+
+                        effects[validCount++] = soundEffect;
                     }
                     catch (Exception e)
                     {
-                        Game1.log.Error("Error loading sound: " + file_path, e);
-                        invalid_sounds++;
-                    }
-                    if (invalid_sounds > 0)
-                    {
-                        Array.Resize(ref effects, effects.Length - invalid_sounds);
+                        Game1.log.Error("Error loading sound: " + track.FilePath, e);
                     }
                 }
-                cue_definition.SetSound(effects, category_index, modification_data.Looped, modification_data.UseReverb);
-                if (is_modification)
-                {
-                    cue_definition.OnModified?.Invoke();
-                }
+
+                if (validCount != effects.Length)
+                    Array.Resize(ref effects, validCount);
+
+                cueDefinition.SetSound(effects, categoryIndex, modificationData.Looped, modificationData.UseReverb);
+                if (isModification)
+                    cueDefinition.OnModified?.Invoke();
             }
-            soundBank.AddCue(cue_definition);
-            //successfully
-            this.cueLoadedDict.TryAdd(key, cue_definition);
+
+            soundBank.AddCue(cueDefinition);
+            this.cueLoadedDict.TryAdd(key, cueDefinition);
         }
         catch (NoAudioHardwareException)
         {

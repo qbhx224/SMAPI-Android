@@ -1448,6 +1448,10 @@ internal class SCore : IDisposable
             case LoadStage.None:
                 this.JustReturnedToTitle = true;
                 this.UpdateWindowTitles();
+#if SMAPI_FOR_ANDROID
+                StardewModdingAPI.Mobile.Runtime.AndroidMapPropertyCache.Clear();
+                StardewModdingAPI.Mobile.Runtime.AndroidAssetCheckScope.Clear();
+#endif
                 break;
 
             case LoadStage.Loaded:

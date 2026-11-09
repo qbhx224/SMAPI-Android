@@ -3,17 +3,19 @@ using System;
 using System.Diagnostics;
 using System.Threading;
 using StardewModdingAPI.Framework;
+using StardewValley;
 
 namespace StardewModdingAPI.Mobile.Runtime;
 
 /// <summary>
 /// Lightweight, zero-allocation-per-frame runtime frame telemetry for Android gameplay diagnostics.
-/// Samples frame cadence, update/draw durations, frame gaps, and GC pressure directly from
-/// <see cref="SGameRunner"/> without installing extra Harmony trampolines or reading /proc/self/smaps.
+/// Samples frame cadence, update/draw durations, frame gaps, GC pressure, and slow-frame context
+/// directly from <see cref="SGameRunner"/> without installing extra Harmony trampolines.
 /// </summary>
 internal static class AndroidFrameTelemetry
 {
-    private const double ReportIntervalSeconds = 15.0;
+    private const double ReportIntervalSeconds = 30.0;
+    private const double SlowFrameThresholdMs = 150.0;
     private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
 
     private static bool wasWorldReady;
@@ -34,6 +36,10 @@ internal static class AndroidFrameTelemetry
     private static int gc0Start;
     private static int gc1Start;
     private static int gc2Start;
+    private static int lastFrameGc2;
+
+    private static double worstSpikeMs;
+    private static string? worstSpikeContext;
 
     private static bool renderOnUiThread;
 
@@ -63,6 +69,9 @@ internal static class AndroidFrameTelemetry
         updateTotalMs += ms;
         if (ms > updateMaxMs)
             updateMaxMs = ms;
+
+        if (ms >= SlowFrameThresholdMs && ms > worstSpikeMs)
+            CaptureSlowFrameContext("upd", ms);
     }
 
     internal static void EndDraw(long startTicks)
@@ -86,15 +95,29 @@ internal static class AndroidFrameTelemetry
                 gapsOver33Ms++;
             if (gapMs > 50.0)
                 gapsOver50Ms++;
+
+            if (gapMs >= SlowFrameThresholdMs && gapMs > worstSpikeMs)
+                CaptureSlowFrameContext("gap", gapMs);
         }
         lastDrawEndTicks = now;
+        lastFrameGc2 = GC.CollectionCount(2);
 
         double elapsedSec = (now - windowStartTicks) / (double)Stopwatch.Frequency;
         if (elapsedSec >= ReportIntervalSeconds)
         {
-            EmitReport(elapsedSec, now);
+            EmitReport(elapsedSec);
             ResetWindow(now, true);
         }
+    }
+
+    private static void CaptureSlowFrameContext(string stage, double ms)
+    {
+        worstSpikeMs = ms;
+        int gc2Now = GC.CollectionCount(2);
+        int gc2Delta = gc2Now - lastFrameGc2;
+        string loc = Game1.currentLocation?.NameOrUniqueName ?? "none";
+        string menu = Game1.activeClickableMenu?.GetType().Name ?? "none";
+        worstSpikeContext = $"{stage}={ms:F0}ms,loc={loc},mode={Game1.gameMode},menu={menu},gc2+={gc2Delta}";
     }
 
     private static void ResetWindow(long nowTicks, bool worldReady)
@@ -117,9 +140,13 @@ internal static class AndroidFrameTelemetry
         gc0Start = GC.CollectionCount(0);
         gc1Start = GC.CollectionCount(1);
         gc2Start = GC.CollectionCount(2);
+        lastFrameGc2 = gc2Start;
+
+        worstSpikeMs = 0;
+        worstSpikeContext = null;
     }
 
-    private static void EmitReport(double elapsedSec, long nowTicks)
+    private static void EmitReport(double elapsedSec)
     {
         double fps = drawCount / Math.Max(0.001, elapsedSec);
         double updAvg = updateCount > 0 ? updateTotalMs / updateCount : 0;
@@ -129,11 +156,12 @@ internal static class AndroidFrameTelemetry
         int dGc2 = GC.CollectionCount(2) - gc2Start;
         int tid = Thread.CurrentThread.ManagedThreadId;
         string gcParams = Environment.GetEnvironmentVariable("MONO_GC_PARAMS") ?? "<default>";
+        string spikeSuffix = worstSpikeContext is not null ? $", worst=({worstSpikeContext})" : string.Empty;
 
         SCore.Instance?.SMAPIMonitor?.Log(
             $"[FrameTelemetry] world {elapsedSec:F1}s: fps={fps:F1}, upd={updAvg:F2}/{updateMaxMs:F1}ms, " +
             $"draw={drwAvg:F2}/{drawMaxMs:F1}ms, gapMax={drawGapMaxMs:F1}ms, >33ms={gapsOver33Ms}, >50ms={gapsOver50Ms}, " +
-            $"gc={dGc0}/{dGc1}/{dGc2}, tid={tid}, mainTid={AndroidMainThread.MainThreadID}, renderOnUI={renderOnUiThread}, gcParams={gcParams}",
+            $"gc={dGc0}/{dGc1}/{dGc2}, tid={tid}, mainTid={AndroidMainThread.MainThreadID}, renderOnUI={renderOnUiThread}, gcParams={gcParams}{spikeSuffix}",
             LogLevel.Trace
         );
     }

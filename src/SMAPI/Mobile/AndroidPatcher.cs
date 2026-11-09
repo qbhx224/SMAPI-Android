@@ -67,6 +67,9 @@ internal static class AndroidPatcher
         AndroidAudioGuard.Init(harmony!);
         AndroidLifecycleGuard.Init(harmony!);
         AndroidSaveStreamOptimizer.Init(harmony!);
+        StardewModdingAPI.Mobile.Runtime.AndroidMapPropertyCache.Init(harmony!);
+        StardewModdingAPI.Mobile.Runtime.AndroidLocationLookupGuard.Init(harmony!);
+        StardewModdingAPI.Mobile.Runtime.AndroidAssetCheckScope.Init(harmony!);
         VectorTypeConverterFix.ApplyPatch(harmony);
         MobileFarmChooserPatcher.Patch(harmony);
         LetterViewerMenuRewriter.ApplyPatch(harmony);

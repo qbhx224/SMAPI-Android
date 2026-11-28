@@ -15,7 +15,7 @@ namespace StardewModdingAPI.Mobile;
 internal class SaveBackupZip
 {
     IMonitor Monitor => SCore.Instance.SMAPIMonitor;
-    readonly int BackupsToKeep = 20;
+    readonly int BackupsToKeep = 5;
     readonly string BackupFolder = Path.Combine(EarlyConstants.ExternalFilesDir, "save-backups");
 
     readonly string BackupLabel =

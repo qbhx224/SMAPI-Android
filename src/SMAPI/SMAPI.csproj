@@ -48,6 +48,10 @@
 
   <Import Project="..\..\build\common.targets" />
 
+  <PropertyGroup>
+    <FileVersion>4.5.2.1</FileVersion>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="DeepCloner" />
     <PackageReference Include="Lib.Harmony" />

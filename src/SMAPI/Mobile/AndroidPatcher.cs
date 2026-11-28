@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection.Emit;
 using HarmonyLib;
 using StardewModdingAPI.Framework;
 using StardewModdingAPI.Internal;
@@ -65,6 +67,7 @@ internal static class AndroidPatcher
 
         SetupModFix();
         ApplyHarmonyPatchAll();
+        PatchSkipInternalFilesMigration(harmony!);
         AndroidAudioGuard.Init(harmony!);
         AndroidLifecycleGuard.Init(harmony!);
         AndroidSaveStreamOptimizer.Init(harmony!);
@@ -95,5 +98,61 @@ internal static class AndroidPatcher
     static void SetDefaultMobileDateTimeScale(Options __instance)
     {
         __instance.dateTimeScale = 1.1f;
+    }
+
+    /// <summary>
+    /// Skip Stardew Valley's legacy Context.FilesDir -> ExternalFilesDir copy-and-delete migration
+    /// inside Game1.InitializeRunner(). In launcher-hosted Android builds, Context.FilesDir holds
+    /// launcher/Flutter runtime data (not Stardew saves), so running that migration copies unrelated
+    /// files into ExternalFilesDir and then deletes them from internal storage.
+    /// The first half of InitializeRunner() (Saves/, Screenshots/, unlocked_multiplayer) stays intact.
+    /// </summary>
+    private static void PatchSkipInternalFilesMigration(Harmony harmony)
+    {
+        try
+        {
+            var target = AccessTools.Method(typeof(Game1), "InitializeRunner");
+            if (target == null)
+            {
+                SCore.Instance.SMAPIMonitor.Log("Game1.InitializeRunner not found; skipping internal files migration patch.", LogLevel.Trace);
+                return;
+            }
+
+            var transpiler = new HarmonyMethod(typeof(AndroidPatcher), nameof(TranspileSkipInternalFilesMigration));
+            harmony.Patch(target, transpiler: transpiler);
+        }
+        catch (Exception ex)
+        {
+            SCore.Instance.SMAPIMonitor.Log($"Failed to patch Game1.InitializeRunner: {ex}", LogLevel.Warn);
+        }
+    }
+
+    private static IEnumerable<CodeInstruction> TranspileSkipInternalFilesMigration(IEnumerable<CodeInstruction> instructions)
+    {
+        var list = new List<CodeInstruction>(instructions);
+        bool patched = false;
+
+        for (int i = 0; i < list.Count - 1; i++)
+        {
+            if ((list[i].opcode == OpCodes.Brfalse_S || list[i].opcode == OpCodes.Brfalse)
+                && list[i + 1].opcode == OpCodes.Ldstr
+                && list[i + 1].operand is string text
+                && text.Contains("GetFilesDir == GetExternalFilesDir", StringComparison.Ordinal))
+            {
+                // Mutate in-place so existing labels and exception blocks remain intact.
+                list[i].opcode = OpCodes.Pop;
+                list[i].operand = null;
+                patched = true;
+                break;
+            }
+        }
+
+        SCore.Instance.SMAPIMonitor.Log(
+            patched
+                ? "Patched Game1.InitializeRunner to skip Context.FilesDir -> ExternalFilesDir migration."
+                : "Game1.InitializeRunner migration anchor not found (already patched or game version changed); left unmodified.",
+            LogLevel.Trace);
+
+        return list;
     }
 }

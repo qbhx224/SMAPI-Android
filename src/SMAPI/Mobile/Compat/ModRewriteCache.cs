@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using StardewModdingAPI.Internal;
 
 namespace StardewModdingAPI.Mobile.Compat;
@@ -51,10 +52,16 @@ internal static class ModRewriteCache
 {
     private const uint Magic = 0x43524D53; // "SMRC"
     private const ushort FormatVersion = 2;
+    private static readonly TimeSpan MaxEntryAge = TimeSpan.FromDays(14);
+    private const long MaxTotalBytes = 64L * 1024 * 1024;
+    private static readonly TimeSpan OrphanTempAge = TimeSpan.FromHours(1);
+    private static readonly TimeSpan TouchInterval = TimeSpan.FromHours(24);
 
     private static readonly string CacheDir = Path.Combine(EarlyConstants.ExternalFilesDir, ".smapi-cache", "mod-rewrite-v1");
     private static string? cachedPipelineFingerprint;
     private static readonly object FingerprintLock = new();
+    private static readonly HashSet<string> ActiveSessionKeys = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object SessionLock = new();
 
     internal static string GetPipelineFingerprint(bool rewriteMods, bool paranoidMode)
     {
@@ -156,6 +163,8 @@ internal static class ModRewriteCache
                 return false;
 
             entry = new CachedRewriteEntry(simpleName, wasChanged, modWarnings, appliedRules, deps, dllBytes, pdbBytes);
+            RecordActiveKey(cacheKey);
+            TouchIfStale(path);
             return true;
         }
         catch
@@ -198,10 +207,152 @@ internal static class ModRewriteCache
             }
 
             File.Move(tempPath, path, overwrite: true);
+            RecordActiveKey(cacheKey);
         }
         catch
         {
             TryDeleteQuietly(tempPath);
+        }
+    }
+
+    /// <summary>
+    /// Prunes stale or oversized <c>*.mcache</c> entries in the background after mod loading finishes.
+    /// Entries used during the current session are always preserved.
+    /// </summary>
+    internal static void PruneStaleEntriesAsync(IMonitor? monitor)
+    {
+        _ = Task.Run(() => PruneStaleEntries(monitor));
+    }
+
+    private static void PruneStaleEntries(IMonitor? monitor)
+    {
+        try
+        {
+            if (!Directory.Exists(CacheDir))
+                return;
+
+            HashSet<string> activeKeys;
+            lock (SessionLock)
+                activeKeys = new HashSet<string>(ActiveSessionKeys, StringComparer.OrdinalIgnoreCase);
+
+            DateTime nowUtc = DateTime.UtcNow;
+            int deletedCount = 0;
+            long freedBytes = 0;
+
+            // Clean up stray temporary files left behind by interrupted writes.
+            foreach (string tmpPath in Directory.EnumerateFiles(CacheDir, "*.tmp"))
+            {
+                try
+                {
+                    FileInfo tmpInfo = new(tmpPath);
+                    if (tmpInfo.Exists && nowUtc - tmpInfo.LastWriteTimeUtc > OrphanTempAge)
+                    {
+                        long len = tmpInfo.Length;
+                        tmpInfo.Delete();
+                        deletedCount++;
+                        freedBytes += len;
+                    }
+                }
+                catch
+                {
+                    // ignore locked/inaccessible temp file
+                }
+            }
+
+            List<(FileInfo File, bool IsActive, DateTime LastWriteUtc, long Length)> entries = new();
+            foreach (string path in Directory.EnumerateFiles(CacheDir, "*.mcache"))
+            {
+                try
+                {
+                    FileInfo info = new(path);
+                    if (!info.Exists)
+                        continue;
+
+                    string stem = Path.GetFileNameWithoutExtension(info.Name);
+                    bool isActive = activeKeys.Contains(stem);
+                    entries.Add((info, isActive, info.LastWriteTimeUtc, info.Length));
+                }
+                catch
+                {
+                    // ignore inaccessible file
+                }
+            }
+
+            if (entries.Count == 0)
+                return;
+
+            List<(FileInfo File, DateTime LastWriteUtc, long Length)> inactiveRemaining = new();
+            long remainingTotalBytes = 0;
+
+            // Pass 1: Evict inactive cache entries older than MaxEntryAge (14 days).
+            foreach (var item in entries)
+            {
+                if (!item.IsActive && nowUtc - item.LastWriteUtc > MaxEntryAge)
+                {
+                    if (TryDeleteAndMeasure(item.File, item.Length, ref deletedCount, ref freedBytes))
+                        continue;
+                }
+
+                remainingTotalBytes += item.Length;
+                if (!item.IsActive)
+                    inactiveRemaining.Add((item.File, item.LastWriteUtc, item.Length));
+            }
+
+            // Pass 2: If total cache size still exceeds MaxTotalBytes (64 MB), evict oldest inactive entries first.
+            if (remainingTotalBytes > MaxTotalBytes && inactiveRemaining.Count > 0)
+            {
+                inactiveRemaining.Sort((a, b) => a.LastWriteUtc.CompareTo(b.LastWriteUtc));
+                foreach (var item in inactiveRemaining)
+                {
+                    if (remainingTotalBytes <= MaxTotalBytes)
+                        break;
+
+                    if (TryDeleteAndMeasure(item.File, item.Length, ref deletedCount, ref freedBytes))
+                        remainingTotalBytes -= item.Length;
+                }
+            }
+
+            if (deletedCount > 0)
+                monitor?.Log($"[ModRewriteCache] Pruned {deletedCount} stale cache file(s), freed {freedBytes / 1024.0 / 1024.0:0.00} MB.", LogLevel.Trace);
+        }
+        catch (Exception ex)
+        {
+            monitor?.Log($"[ModRewriteCache] Background cache prune failed: {ex.Message}", LogLevel.Trace);
+        }
+    }
+
+    private static void RecordActiveKey(string cacheKey)
+    {
+        lock (SessionLock)
+            ActiveSessionKeys.Add(cacheKey);
+    }
+
+    private static void TouchIfStale(string path)
+    {
+        try
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            if (nowUtc - File.GetLastWriteTimeUtc(path) > TouchInterval)
+                File.SetLastWriteTimeUtc(path, nowUtc);
+        }
+        catch
+        {
+            // best-effort timestamp refresh
+        }
+    }
+
+    private static bool TryDeleteAndMeasure(FileInfo file, long length, ref int deletedCount, ref long freedBytes)
+    {
+        try
+        {
+            file.Delete();
+            deletedCount++;
+            freedBytes += length;
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

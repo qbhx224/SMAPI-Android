@@ -616,7 +616,7 @@ internal class SCore : IDisposable
             if (this.Settings.EnableConfigMenu)
                 new GenericModConfigMenuIntegration(this.Monitor, this.Translator, () => this.Settings, this.ReloadSettings).Register(this.ModRegistry);
 #else
-
+            StardewModdingAPI.Mobile.Compat.ModRewriteCache.PruneStaleEntriesAsync(this.Monitor);
             AndroidModLoaderManager.CurrentStatus = AndroidModLoaderManager.LoadStatus.LoadedAndNeedToConfirm;
 #endif
         }

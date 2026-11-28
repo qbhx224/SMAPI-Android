@@ -5,6 +5,7 @@ using StardewModdingAPI.Internal;
 using StardewModdingAPI.Mobile.Audio;
 using StardewModdingAPI.Mobile.Facade;
 using StardewModdingAPI.Mobile.Vectors;
+using StardewValley;
 using StardewValley.Menus;
 
 namespace StardewModdingAPI.Mobile;
@@ -85,5 +86,14 @@ internal static class AndroidPatcher
         TitleMenu.PromptedEmergencySave = true;
         __result = false;
         return false;
+    }
+
+    // Use a sensible 110% default date/time box size for new saves on high-DPI Android screens
+    // (existing saves overwrite dateTimeScale during XML deserialization, so player choices stay intact).
+    [HarmonyPatch(typeof(Options), "setToDefaults_Mobile")]
+    [HarmonyPostfix]
+    static void SetDefaultMobileDateTimeScale(Options __instance)
+    {
+        __instance.dateTimeScale = 1.1f;
     }
 }

@@ -25,13 +25,24 @@ internal class SDisplayDevice : XnaDisplayDevice
     /// <inheritdoc />
     protected override void DrawImpl(Tile tile, Location location, float layerDepth, Texture2D tileSheetTexture)
     {
-        // get rotation and effects
-        float rotation = this.GetRotation(tile);
-        SpriteEffects effects = this.GetSpriteEffects(tile);
         var sourceRect = this.m_sourceRectangle;
-        var origin = new Vector2(sourceRect.Width / 2f, sourceRect.Height / 2f);
+        var origin = new Vector2(sourceRect.Width * 0.5f, sourceRect.Height * 0.5f);
         this.m_tilePosition.X += origin.X * Layer.zoom;
         this.m_tilePosition.Y += origin.X * Layer.zoom;
+
+        // Fast path: 99%+ of map tiles have no tile properties, avoiding two dictionary lookups per tile per frame.
+        float rotation;
+        SpriteEffects effects;
+        if (tile.Properties.Count == 0)
+        {
+            rotation = 0f;
+            effects = SpriteEffects.None;
+        }
+        else
+        {
+            rotation = this.GetRotation(tile);
+            effects = this.GetSpriteEffects(tile);
+        }
 
         // apply
         this.m_spriteBatchAlpha.Draw(tileSheetTexture, this.m_tilePosition, sourceRect, this.m_modulationColour, rotation, origin, Layer.zoom, effects, layerDepth);

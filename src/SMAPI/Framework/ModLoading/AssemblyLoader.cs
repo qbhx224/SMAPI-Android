@@ -11,6 +11,7 @@ using StardewModdingAPI.Framework.Extensions;
 using StardewModdingAPI.Framework.ModLoading.Framework;
 using StardewModdingAPI.Framework.ModLoading.Symbols;
 using StardewModdingAPI.Metadata;
+using StardewModdingAPI.Mobile;
 using StardewModdingAPI.Toolkit.Framework.BundledModData;
 using StardewModdingAPI.Toolkit.Utilities;
 
@@ -49,6 +50,9 @@ internal class AssemblyLoader : IDisposable
     /// <summary>Whether to rewrite mods for compatibility.</summary>
     private readonly bool RewriteMods;
 
+    /// <summary>Whether paranoid mode diagnostics are enabled.</summary>
+    private readonly bool ParanoidMode;
+
     /// <summary>Whether to include more technical details about broken mods in the TRACE logs. This is mainly useful for creating compatibility rewriters.</summary>
     private readonly bool LogTechnicalDetailsForBrokenMods;
 
@@ -66,6 +70,7 @@ internal class AssemblyLoader : IDisposable
     {
         this.Monitor = monitor;
         this.RewriteMods = rewriteMods;
+        this.ParanoidMode = paranoidMode;
         this.LogTechnicalDetailsForBrokenMods = logTechnicalDetailsForBrokenMods;
         this.AssemblyMap = this.TrackForDisposal(Constants.GetAssemblyMap(targetPlatform));
 
@@ -111,6 +116,13 @@ internal class AssemblyLoader : IDisposable
     /// <exception cref="IncompatibleInstructionException">An incompatible CIL instruction was found while rewriting the assembly.</exception>
     public Assembly Load(IModMetadata mod, FileInfo assemblyFile, bool assumeCompatible)
     {
+#if SMAPI_FOR_ANDROID
+        // Fast path: try loading pre-rewritten assembly (and any local dependencies) directly from disk cache,
+        // bypassing Mono.Cecil parsing, instruction rewriting, and serialization on warm launches.
+        if (assemblyFile.Exists && this.TryLoadFromRewriteCache(mod, assemblyFile, out Assembly? cachedAssembly))
+            return cachedAssembly!;
+#endif
+
         // get referenced local assemblies
         AssemblyParseResult[] assemblies;
         {
@@ -145,8 +157,16 @@ internal class AssemblyLoader : IDisposable
             if (!assembly.HasDefinition)
                 continue;
 
+#if SMAPI_FOR_ANDROID
+            List<string> compatRules = [];
+            bool preCompatChanged = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidCompatRewriterPipeline.PreRewrite(assembly.Definition, compatRules);
+#endif
+
             // rewrite assembly
             bool changed = this.RewriteAssembly(mod, assembly.Definition, loggedMessages, logPrefix: "      ");
+#if SMAPI_FOR_ANDROID
+            changed |= preCompatChanged;
+#endif
 
             // detect broken assembly reference
             foreach (AssemblyNameReference reference in assembly.Definition.MainModule.AssemblyReferences)
@@ -161,7 +181,31 @@ internal class AssemblyLoader : IDisposable
                 }
             }
 
+#if SMAPI_FOR_ANDROID
+            if (mod.Warnings != ModWarning.BrokenCodeLoaded)
+            {
+                if (StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidCompatRewriterPipeline.PostRewrite(assembly.Definition, compatRules))
+                    changed = true;
+
+                if (compatRules.Count > 0)
+                    this.Monitor.Log($"      Applied Android compat rules [{string.Join(", ", compatRules)}] to {assembly.File.Name}.");
+
+                StardewModdingAPI.AndroidRuntime.Plugins.ModFixPluginHost.Instance.ApplyAssemblyRewriters(assembly, out bool hasRewriteMod, out var err);
+                if (err != null)
+                {
+                    mod.SetWarning(ModWarning.BrokenCodeLoaded);
+                }
+                else if (hasRewriteMod)
+                {
+                    changed = true;
+                    compatRules.Add("ModFixPlugin");
+                }
+            }
+#endif
+
             // load assembly
+            byte[]? rewrittenDllBytes = null;
+            byte[]? rewrittenPdbBytes = null;
             if (changed)
             {
                 if (!oneAssembly)
@@ -171,8 +215,9 @@ internal class AssemblyLoader : IDisposable
                 using MemoryStream outAssemblyStream = new();
                 using MemoryStream outSymbolStream = new();
                 assembly.Definition.Write(outAssemblyStream, new WriterParameters { WriteSymbols = true, SymbolStream = outSymbolStream, SymbolWriterProvider = this.SymbolWriterProvider });
-                byte[] bytes = outAssemblyStream.ToArray();
-                lastAssembly = Assembly.Load(bytes, outSymbolStream.ToArray());
+                rewrittenDllBytes = outAssemblyStream.ToArray();
+                rewrittenPdbBytes = outSymbolStream.ToArray();
+                lastAssembly = Assembly.Load(rewrittenDllBytes, rewrittenPdbBytes);
             }
             else
             {
@@ -180,6 +225,11 @@ internal class AssemblyLoader : IDisposable
                     this.Monitor.Log($"      Loading assembly '{assembly.File.Name}'...");
                 lastAssembly = Assembly.UnsafeLoadFrom(assembly.File.FullName);
             }
+
+#if SMAPI_FOR_ANDROID
+            if (!mod.Warnings.HasFlag(ModWarning.BrokenCodeLoaded) && assembly.File.Exists)
+                this.TrySaveToRewriteCache(mod, assembly, changed, compatRules, rewrittenDllBytes, rewrittenPdbBytes);
+#endif
 
             // track loaded assembly for definition resolution
             this.AssemblyDefinitionResolver.Add(assembly.Definition);
@@ -192,6 +242,142 @@ internal class AssemblyLoader : IDisposable
         // last assembly loaded is the root
         return lastAssembly!;
     }
+
+#if SMAPI_FOR_ANDROID
+    private bool TryLoadFromRewriteCache(IModMetadata mod, FileInfo rootFile, out Assembly? loadedAssembly)
+    {
+        loadedAssembly = null;
+        try
+        {
+            string fingerprint = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.GetPipelineFingerprint(this.RewriteMods, this.ParanoidMode);
+            HashSet<string> loadedNames = new(StringComparer.Ordinal);
+            foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                string? n = asm.GetName().Name;
+                if (n != null)
+                    loadedNames.Add(n);
+            }
+
+            List<(FileInfo File, StardewModdingAPI.AndroidRuntime.Compat.Rewriters.CachedRewriteEntry Entry)> plan = [];
+            HashSet<string> plannedFiles = new(StringComparer.OrdinalIgnoreCase);
+            if (!this.TryBuildCacheLoadPlan(rootFile, fingerprint, loadedNames, plannedFiles, plan))
+                return false;
+
+            if (plan.Count == 0)
+                return false;
+
+            // Ensure root assembly isn't already loaded (preserve SMAPI duplicate-mod detection).
+            if (loadedNames.Contains(plan[^1].Entry.AssemblySimpleName))
+                return false;
+
+            Assembly? last = null;
+            for (int i = 0; i < plan.Count; i++)
+            {
+                (FileInfo file, StardewModdingAPI.AndroidRuntime.Compat.Rewriters.CachedRewriteEntry entry) = plan[i];
+                if (loadedNames.Contains(entry.AssemblySimpleName))
+                    continue;
+
+                last = entry.WasChanged
+                    ? Assembly.Load(entry.RewrittenDllBytes, entry.RewrittenPdbBytes.Length > 0 ? entry.RewrittenPdbBytes : null)
+                    : Assembly.UnsafeLoadFrom(file.FullName);
+
+                if (entry.ModWarnings != 0)
+                    mod.SetWarning((ModWarning)entry.ModWarnings);
+
+                loadedNames.Add(entry.AssemblySimpleName);
+                this.AssemblyDefinitionResolver.TryAddSearchDirectory(file.DirectoryName);
+                this.Monitor.Log(
+                    $"      [ModRewriteCache] cache-hit {file.Name} (changed={entry.WasChanged}" +
+                    (string.IsNullOrEmpty(entry.AppliedRules) ? ")." : $", rules=[{entry.AppliedRules}]).")
+                );
+            }
+
+            loadedAssembly = last;
+            return loadedAssembly != null;
+        }
+        catch
+        {
+            loadedAssembly = null;
+            return false;
+        }
+    }
+
+    private bool TryBuildCacheLoadPlan(
+        FileInfo file,
+        string fingerprint,
+        HashSet<string> alreadyLoadedNames,
+        HashSet<string> plannedFiles,
+        List<(FileInfo File, StardewModdingAPI.AndroidRuntime.Compat.Rewriters.CachedRewriteEntry Entry)> plan)
+    {
+        if (!file.Exists || !plannedFiles.Add(file.FullName))
+            return true;
+
+        byte[] rawBytes = File.ReadAllBytes(file.FullName);
+        string key = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.ComputeAssemblyKey(fingerprint, file, rawBytes);
+        if (!StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.TryRead(key, out StardewModdingAPI.AndroidRuntime.Compat.Rewriters.CachedRewriteEntry? entry) || entry is null)
+            return false;
+
+        // Recursively plan local dependencies first (leaf-to-root order).
+        string dir = file.DirectoryName ?? string.Empty;
+        for (int i = 0; i < entry.LocalDependencyFiles.Length; i++)
+        {
+            string depFileName = entry.LocalDependencyFiles[i];
+            string depNameWithoutExt = Path.GetFileNameWithoutExtension(depFileName);
+            if (alreadyLoadedNames.Contains(depNameWithoutExt))
+                continue;
+
+            FileInfo depFile = new(Path.Combine(dir, depFileName));
+            if (!depFile.Exists)
+                return false;
+
+            if (!this.TryBuildCacheLoadPlan(depFile, fingerprint, alreadyLoadedNames, plannedFiles, plan))
+                return false;
+        }
+
+        plan.Add((file, entry));
+        return true;
+    }
+
+    private void TrySaveToRewriteCache(
+        IModMetadata mod,
+        AssemblyParseResult assembly,
+        bool changed,
+        List<string> compatRules,
+        byte[]? rewrittenDllBytes,
+        byte[]? rewrittenPdbBytes)
+    {
+        try
+        {
+            string fingerprint = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.GetPipelineFingerprint(this.RewriteMods, this.ParanoidMode);
+            byte[] rawBytes = File.ReadAllBytes(assembly.File.FullName);
+            string key = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.ComputeAssemblyKey(fingerprint, assembly.File, rawBytes);
+
+            string dir = assembly.File.DirectoryName ?? string.Empty;
+            List<string> localDeps = [];
+            foreach (AssemblyNameReference dep in assembly.Definition.MainModule.AssemblyReferences)
+            {
+                string depFileName = $"{dep.Name}.dll";
+                if (File.Exists(Path.Combine(dir, depFileName)))
+                    localDeps.Add(depFileName);
+            }
+
+            StardewModdingAPI.AndroidRuntime.Compat.Rewriters.CachedRewriteEntry entry = new(
+                assemblySimpleName: assembly.Definition.Name.Name,
+                wasChanged: changed,
+                modWarnings: (int)mod.Warnings,
+                appliedRules: string.Join(", ", compatRules),
+                localDependencyFiles: localDeps.ToArray(),
+                rewrittenDllBytes: changed ? (rewrittenDllBytes ?? Array.Empty<byte>()) : Array.Empty<byte>(),
+                rewrittenPdbBytes: changed ? (rewrittenPdbBytes ?? Array.Empty<byte>()) : Array.Empty<byte>()
+            );
+            StardewModdingAPI.AndroidRuntime.Compat.Rewriters.ModRewriteCache.TryWrite(key, entry);
+        }
+        catch
+        {
+            // best-effort caching; never fail mod loading
+        }
+    }
+#endif
 
     /// <summary>Get whether an assembly is loaded.</summary>
     /// <param name="reference">The assembly name reference.</param>

@@ -13,6 +13,15 @@ internal class ComparableListWatcher<TValue> : BaseDisposableWatcher, ICollectio
     /// <summary>The collection to watch.</summary>
     private readonly ICollection<TValue> CurrentValues;
 
+    /// <summary>The collection as an indexed list, when supported.</summary>
+    private readonly IList<TValue>? CurrentList;
+
+    /// <summary>The comparer used by the list snapshot and the set diff.</summary>
+    private readonly IEqualityComparer<TValue> Comparer;
+
+    /// <summary>The previous sequence for the unchanged-list fast path.</summary>
+    private readonly List<TValue>? LastSnapshot;
+
     /// <summary>The values during the previous update.</summary>
     private HashSet<TValue> LastValues;
 
@@ -53,6 +62,9 @@ internal class ComparableListWatcher<TValue> : BaseDisposableWatcher, ICollectio
     {
         this.Name = name;
         this.CurrentValues = values;
+        this.CurrentList = values as IList<TValue>;
+        this.Comparer = comparer;
+        this.LastSnapshot = this.CurrentList is null ? null : new List<TValue>(values.Count);
         this.LastValues = new HashSet<TValue>(comparer);
         this.NewValues = new HashSet<TValue>(comparer);
     }
@@ -64,8 +76,11 @@ internal class ComparableListWatcher<TValue> : BaseDisposableWatcher, ICollectio
         this.IsChanged = false;
 
         // optimize for zero items
-        if (this.CurrentValues.Count == 0)
+        int count = this.CurrentValues.Count;
+        if (count == 0)
         {
+            this.LastSnapshot?.Clear();
+            this.NewValues.Clear();
             if (this.LastValues.Count > 0)
             {
                 this.RemovedImpl.AddRange(this.LastValues);
@@ -73,6 +88,18 @@ internal class ComparableListWatcher<TValue> : BaseDisposableWatcher, ICollectio
                 this.IsChanged = true;
             }
             return;
+        }
+
+        if (this.CurrentList is { } list && this.LastSnapshot is { } snapshot && count == snapshot.Count)
+        {
+            int i = 0;
+            for (; i < count; i++)
+            {
+                if (!this.Comparer.Equals(list[i], snapshot[i]))
+                    break;
+            }
+            if (i == count)
+                return;
         }
 
         // get new values
@@ -104,6 +131,19 @@ internal class ComparableListWatcher<TValue> : BaseDisposableWatcher, ICollectio
             this.IsChanged = true;
             (this.LastValues, this.NewValues) = (this.NewValues, this.LastValues); // reuse the now-unused previous 'LastValues' set on the next update
         }
+
+        if (this.LastSnapshot is not null)
+        {
+            this.LastSnapshot.Clear();
+            this.LastSnapshot.AddRange(this.CurrentValues);
+        }
+    }
+
+    /// <inheritdoc />
+    public override void Dispose()
+    {
+        base.Dispose();
+        this.LastSnapshot?.Clear();
     }
 
     /// <inheritdoc />

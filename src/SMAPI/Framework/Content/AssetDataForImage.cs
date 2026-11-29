@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI.Framework.Extensions;
+using StardewModdingAPI.Mobile;
 using StardewValley;
 
 namespace StardewModdingAPI.Framework.Content;
@@ -36,6 +37,18 @@ internal class AssetDataForImage : AssetData<Texture2D>, IAssetDataForImage
     {
         if (source == null)
             throw new ArgumentNullException(nameof(source), "Can't patch from null source data.");
+
+#if SMAPI_FOR_ANDROID
+        if (StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.IsOnBackgroundThread)
+        {
+            StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.InvokeOnGameThread(() =>
+            {
+                this.PatchImage(source, sourceArea, targetArea, patchMode);
+            }, null);//don't log 
+
+            return;
+        }
+#endif
 
         // get normalized bounds
         this.GetPatchBounds(ref sourceArea, ref targetArea, source.Width, source.Height);
@@ -81,6 +94,16 @@ internal class AssetDataForImage : AssetData<Texture2D>, IAssetDataForImage
         if (source == null)
             throw new ArgumentNullException(nameof(source), "Can't patch from a null source texture.");
 
+#if SMAPI_FOR_ANDROID
+        if (StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.IsOnBackgroundThread)
+        {
+            StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.InvokeOnGameThread(() =>
+            {
+                this.PatchImage(source, sourceArea, targetArea, patchMode);
+            });
+            return;
+        }
+#endif
         // get normalized bounds
         this.GetPatchBounds(ref sourceArea, ref targetArea, source.Width, source.Height);
         if (!source.Bounds.Contains(sourceArea.Value))
@@ -141,6 +164,18 @@ internal class AssetDataForImage : AssetData<Texture2D>, IAssetDataForImage
     /// <exception cref="InvalidOperationException">The content being read isn't an image.</exception>
     private void PatchImageImpl(Color[] sourceData, int sourceWidth, int sourceHeight, Rectangle sourceArea, Rectangle targetArea, PatchMode patchMode, int startRow = 0)
     {
+#if SMAPI_FOR_ANDROID
+        if (StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.IsOnGameThread is false)
+        {
+            StardewModdingAPI.AndroidRuntime.Host.AndroidThreadAffinity.InvokeOnGameThread(() =>
+            {
+                this.PatchImageImpl(sourceData, sourceWidth, sourceHeight, sourceArea, targetArea, patchMode, startRow);
+            }, null);
+
+            return;
+        }
+#endif
+
         // get texture info
         Texture2D target = this.Data;
         int pixelCount = sourceArea.Width * sourceArea.Height;

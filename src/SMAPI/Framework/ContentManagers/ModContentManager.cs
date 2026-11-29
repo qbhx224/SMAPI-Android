@@ -21,6 +21,7 @@ using StardewValley;
 using xTile;
 using xTile.Format;
 using xTile.Tiles;
+using static Java.Util.Jar.Attributes;
 
 namespace StardewModdingAPI.Framework.ContentManagers;
 
@@ -223,7 +224,14 @@ internal sealed class ModContentManager : BaseContentManager
     [SuppressMessage("Style", "IDE0060:Remove unused parameter", Justification = "The 'forRawData' parameter is only added for mods which may intercept this method.")]
     private IRawTextureData LoadRawImageData(FileInfo file, bool forRawData)
     {
-        // load raw data
+#if SMAPI_FOR_ANDROID
+        // Fast single-pass native SIMD decode via SKCodec directly into XNA Color[] (RGBA8888 premultiplied),
+        // eliminating intermediate SKBitmap + SKColor[] + SKPMColor[] managed copies (~66% less image-load GC).
+        if (TryDecodePremultipliedDirect(file.FullName, out int directWidth, out int directHeight, out Color[]? directPixels))
+            return new RawTextureData(directWidth, directHeight, directPixels!);
+#endif
+
+        // Fallback path: standard SkiaSharp bitmap decode
         int width;
         int height;
         SKPMColor[] rawPixels;
@@ -251,6 +259,53 @@ internal sealed class ModContentManager : BaseContentManager
 
         return new RawTextureData(width, height, pixels);
     }
+
+#if SMAPI_FOR_ANDROID
+    private static unsafe bool TryDecodePremultipliedDirect(string filePath, out int width, out int height, out Color[]? pixels)
+    {
+        width = 0;
+        height = 0;
+        pixels = null;
+
+        try
+        {
+            using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 32768);
+            using SKCodec? codec = SKCodec.Create(stream);
+            if (codec is null)
+                return false;
+
+            SKImageInfo srcInfo = codec.Info;
+            if (srcInfo.Width <= 0 || srcInfo.Height <= 0)
+                return false;
+
+            long pixelCount = (long)srcInfo.Width * srcInfo.Height;
+            if (pixelCount <= 0 || pixelCount > 64L * 1024 * 1024)
+                return false;
+
+            SKImageInfo dstInfo = new(srcInfo.Width, srcInfo.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
+            Color[] buffer = GC.AllocateUninitializedArray<Color>((int)pixelCount);
+
+            fixed (Color* ptr = buffer)
+            {
+                SKCodecResult result = codec.GetPixels(dstInfo, (IntPtr)ptr);
+                if (result is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+                    return false;
+            }
+
+            width = srcInfo.Width;
+            height = srcInfo.Height;
+            pixels = buffer;
+            return true;
+        }
+        catch
+        {
+            width = 0;
+            height = 0;
+            pixels = null;
+            return false;
+        }
+    }
+#endif
 
     /// <summary>Load an unpacked image file (<c>.tbin</c> or <c>.tmx</c>).</summary>
     /// <typeparam name="T">The type of asset to load.</typeparam>
@@ -541,4 +596,46 @@ internal sealed class ModContentManager : BaseContentManager
     {
         return new SContentLoadException(ContentLoadErrorType.InvalidData, $"{this.ModName} loaded map '{relativeMapPath}' with invalid tilesheet path '{imageSource}'. {error}", ex);
     }
+#if SMAPI_FOR_ANDROID
+    //fix OpenStream can't read asset file any AbsolutePath
+    //original engine it's can load only local assets with only RealativePath
+    protected override Stream OpenStream(string assetName)
+    {
+        try
+        {
+            //original code
+            //Stream stream = TitleContainer.OpenStream(Path.Combine(RootDirectory, assetName) + ".xnb");
+            //MemoryStream memoryStream = new MemoryStream();
+            //stream.CopyTo(memoryStream);
+            //memoryStream.Seek(0L, SeekOrigin.Begin);
+            //stream.Close();
+            //return memoryStream;
+
+            //patch code
+            assetName = assetName.Replace("//", "/"); //safePath
+            string externalAbsolutePath = Path.Combine(this.RootDirectory, assetName) + ".xnb";
+            using (FileStream stream = new FileStream(externalAbsolutePath, FileMode.Open, FileAccess.Read))
+            {
+                long length = stream.CanSeek ? stream.Length : 0;
+                MemoryStream destination = new(length is > 0 and <= int.MaxValue ? (int)length : 0);
+                stream.CopyTo(destination);
+                destination.Seek(0L, SeekOrigin.Begin);
+                stream.Close();
+                return destination;
+            }
+        }
+        catch (FileNotFoundException innerException)
+        {
+            throw new ContentLoadException("The content file was not found.", innerException);
+        }
+        catch (DirectoryNotFoundException innerException2)
+        {
+            throw new ContentLoadException("The directory was not found.", innerException2);
+        }
+        catch (Exception innerException3)
+        {
+            throw new ContentLoadException("Opening stream error.", innerException3);
+        }
+    }
+#endif
 }

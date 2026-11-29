@@ -118,8 +118,33 @@ internal abstract class BaseContentManager : LocalizedContentManager, IContentMa
     public virtual bool DoesAssetExist<T>(IAssetName assetName)
         where T : notnull
     {
-        if (this.CheckGameFolderForAssetExists && base.DoesAssetExist<T>(assetName.Name))
-            return true;
+        if (this.CheckGameFolderForAssetExists)
+        {
+#if SMAPI_FOR_ANDROID
+            if (StardewModdingAPI.AndroidRuntime.Runtime.AndroidAssetCheckScope.IsActive)
+            {
+                if (StardewModdingAPI.AndroidRuntime.Runtime.AndroidAssetCheckScope.TryGet(this.RootDirectory, assetName.Name, out bool cachedExists))
+                {
+                    if (cachedExists)
+                        return true;
+                }
+                else
+                {
+                    bool diskExists = base.DoesAssetExist<T>(assetName.Name);
+                    StardewModdingAPI.AndroidRuntime.Runtime.AndroidAssetCheckScope.Remember(this.RootDirectory, assetName.Name, diskExists);
+                    if (diskExists)
+                        return true;
+                }
+            }
+            else if (base.DoesAssetExist<T>(assetName.Name))
+            {
+                return true;
+            }
+#else
+            if (base.DoesAssetExist<T>(assetName.Name))
+                return true;
+#endif
+        }
 
         return this.Cache.ContainsKey(assetName.Name);
     }

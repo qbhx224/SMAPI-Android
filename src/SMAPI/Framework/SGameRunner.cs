@@ -7,6 +7,7 @@ using StardewModdingAPI.Framework.Input;
 using StardewModdingAPI.Framework.Reflection;
 using StardewValley;
 using StardewValley.Logging;
+using StardewModdingAPI.Internal;
 
 namespace StardewModdingAPI.Framework;
 
@@ -41,7 +42,11 @@ internal class SGameRunner : GameRunner
     private readonly Action<LoadStage> OnLoadStageChanged;
 
     /// <summary>Raised when XNA is updating (roughly 60 times per second).</summary>
+#if SMAPI_FOR_ANDROID
+    internal Action<GameTime, Action> OnGameUpdating;
+#else
     private readonly Action<GameTime, Action> OnGameUpdating;
+#endif
 
     /// <summary>Raised when the game instance for a local split-screen player is updating (once per <see cref="OnGameUpdating"/> per player).</summary>
     private readonly Action<SGame, GameTime, Action> OnPlayerInstanceUpdating;
@@ -51,6 +56,12 @@ internal class SGameRunner : GameRunner
 
     /// <summary>Raised after an instance finishes a draw loop.</summary>
     private readonly Action<RenderTarget2D> OnPlayerInstanceRendered;
+
+    /// <summary>Cached delegate for <see cref="RunBaseUpdate"/> to avoid per-frame closure allocations.</summary>
+    private readonly Action RunBaseUpdateDelegate;
+
+    /// <summary>The <see cref="GameTime"/> for the active <see cref="Update"/> tick.</summary>
+    private GameTime? CurrentUpdateGameTime;
 
 
     /*********
@@ -96,6 +107,7 @@ internal class SGameRunner : GameRunner
         this.OnPlayerInstanceUpdating = onPlayerInstanceUpdating;
         this.OnPlayerInstanceRendered = onPlayerInstanceRendered;
         this.OnGameExiting = onGameExiting;
+        this.RunBaseUpdateDelegate = this.RunBaseUpdate;
     }
 
     /// <summary>Create a game instance for a local player.</summary>
@@ -133,8 +145,6 @@ internal class SGameRunner : GameRunner
     /// <inheritdoc />
     public override void RemoveGameInstance(Game1 gameInstance)
     {
-        base.RemoveGameInstance(gameInstance);
-
         if (this.gameInstances.Count <= 1)
             EarlyConstants.LogScreenId = null;
         this.UpdateForSplitScreenChanges();
@@ -170,7 +180,26 @@ internal class SGameRunner : GameRunner
     /// <param name="gameTime">A snapshot of the game timing state.</param>
     protected override void Update(GameTime gameTime)
     {
-        this.OnGameUpdating(gameTime, () => base.Update(gameTime));
+#if SMAPI_FOR_ANDROID
+        long startTicks = StardewModdingAPI.AndroidRuntime.Runtime.AndroidFrameTelemetry.BeginTiming();
+#endif
+        this.CurrentUpdateGameTime = gameTime;
+        this.OnGameUpdating(gameTime, this.RunBaseUpdateDelegate);
+#if SMAPI_FOR_ANDROID
+        StardewModdingAPI.AndroidRuntime.Runtime.AndroidFrameTelemetry.EndUpdate(startTicks);
+#endif
+    }
+
+    private void RunBaseUpdate()
+    {
+        try
+        {
+            base.Update(this.CurrentUpdateGameTime!);
+        }
+        catch (Exception err)
+        {
+            this.Monitor.Log($"Game runner update failed: {err.GetLogSummary()}", LogLevel.Trace);
+        }
     }
 
     /// <summary>Update metadata when a split screen is added or removed.</summary>
@@ -190,4 +219,35 @@ internal class SGameRunner : GameRunner
                 Context.LastRemovedScreenId = id;
         }
     }
+
+#if SMAPI_FOR_ANDROID
+    public static event Action<GameTime>? _EventOnDraw;
+    protected override void Draw(GameTime time)
+    {
+        long startTicks = StardewModdingAPI.AndroidRuntime.Runtime.AndroidFrameTelemetry.BeginTiming();
+        base.Draw(time);
+
+        try
+        {
+            _EventOnDraw?.Invoke(time);
+        }
+        catch (Exception ex)
+        {
+            this.Monitor.Log(ex.GetLogSummary(), LogLevel.Error);
+        }
+        finally
+        {
+            StardewModdingAPI.AndroidRuntime.Runtime.AndroidFrameTelemetry.EndDraw(startTicks);
+        }
+    }
+
+    internal static void RegisterOnDraw(Action<GameTime> draw)
+    {
+        _EventOnDraw += draw;
+    }
+    internal static void UnregisterOnDraw(Action<GameTime> draw)
+    {
+        _EventOnDraw -= draw;
+    }
+#endif
 }

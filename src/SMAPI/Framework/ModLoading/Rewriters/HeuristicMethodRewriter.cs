@@ -78,10 +78,20 @@ internal class HeuristicMethodRewriter : BaseInstructionHandler
             loadInstructions[i] = loadInstruction;
         }
 
-        // rewrite method reference
-        foreach (Instruction? loadInstruction in loadInstructions)
-            cil.InsertBefore(instruction, loadInstruction);
-        instruction.Operand = module.ImportReference(method);
+        // rewrite method reference while keeping any branch targets (e.g. ternary last arg) landing BEFORE the injected default arguments
+        OpCode originalOpCode = instruction.OpCode;
+        MethodReference importedMethod = module.ImportReference(method);
+
+        instruction.OpCode = loadInstructions[0].OpCode;
+        instruction.Operand = loadInstructions[0].Operand;
+
+        Instruction anchor = instruction;
+        for (int i = 1; i < loadInstructions.Length; i++)
+        {
+            cil.InsertAfter(anchor, loadInstructions[i]);
+            anchor = loadInstructions[i];
+        }
+        cil.InsertAfter(anchor, cil.Create(originalOpCode, importedMethod));
 
         this.Phrases.Add($"{methodRef.DeclaringType.Name}.{methodRef.Name} (added missing optional parameters)");
         return this.MarkRewritten();

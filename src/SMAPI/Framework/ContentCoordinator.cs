@@ -267,12 +267,42 @@ internal class ContentCoordinator : IDisposable
         // Note that we *must* propagate changes here, otherwise when mods invalidate the cache later to reapply
         // their changes, the assets won't be found in the cache so no changes will be propagated.
         if (LocalizedContentManager.CurrentLanguageCode != LocalizedContentManager.LanguageCode.en)
+        {
+#if SMAPI_FOR_ANDROID
+            this.InvalidateCache((contentManager, rawName, assetType) => contentManager is GameContentManager
+                && (assetType != typeof(Texture2D) || this.MayHaveLocalizedTextureConflict(contentManager, rawName)));
+#else
             this.InvalidateCache((contentManager, _, _) => contentManager is GameContentManager);
+#endif
+        }
 
         // clear the localized assets lookup (to match the logic in Game1.CleanupReturningToTitle)
         foreach ((_, Dictionary<string, string> localizedAssets) in this.LocalizedAssetNames.GetActiveValues())
             localizedAssets.Clear();
     }
+
+#if SMAPI_FOR_ANDROID
+    /// <summary>Whether clearing localized asset names may change which texture gets loaded.</summary>
+    private bool MayHaveLocalizedTextureConflict(IContentManager contentManager, string rawName)
+    {
+        AssetName assetName = this.ParseAssetName(rawName, allowLocales: true);
+
+        // Managed assets aren't localized, and checking them would reacquire the cache invalidation read lock.
+        if (this.IsManagedAssetKey(assetName))
+            return false;
+
+        if (assetName.LocaleCode is not null || assetName.BaseName.EndsWith("_international", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (this.LocalizedAssetNames.Value.TryGetValue(assetName.Name, out string? mappedName))
+            return !string.Equals(mappedName, assetName.Name, StringComparison.OrdinalIgnoreCase);
+
+        var language = LocalizedContentManager.CurrentLanguageCode;
+        string localeCode = contentManager.GetLocale(language);
+        return contentManager.DoesAssetExist<Texture2D>(new AssetName(assetName.BaseName, localeCode, language))
+            || contentManager.DoesAssetExist<Texture2D>(new AssetName(assetName.BaseName + "_international", null, null));
+    }
+#endif
 
     /// <summary>Parse a raw asset name.</summary>
     /// <param name="rawName">The raw asset name to parse.</param>

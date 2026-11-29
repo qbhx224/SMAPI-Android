@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -141,6 +142,8 @@ internal static class AndroidModLoaderManager
         StardewModdingAPI.Framework.Monitor.RegisterOnLogImpl(OnLogImpl);
         queueNumberShowLogger++;
         ClearLogs();
+        SMAPIActivityTool.SetLoadingInputBlocked(true);
+        SMAPIActivityTool.ReportStartupProgress("正在加载 SMAPI 模组与游戏内容...", 0, false);
     }
 
     internal static void StopLoggerToScreen()
@@ -148,6 +151,8 @@ internal static class AndroidModLoaderManager
         StardewModdingAPI.Framework.Monitor.UnregisterOnLogImpl(OnLogImpl);
         queueNumberShowLogger--;
         ClearLogs();
+        SMAPIActivityTool.SetLoadingInputBlocked(false);
+        SMAPIActivityTool.ReportStartupProgress("启动完成", 0, true);
     }
 
     static void OnLogImpl(ConsoleLogLevel logLevel, string msg)
@@ -158,6 +163,19 @@ internal static class AndroidModLoaderManager
             string[] lines = msg.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
             foreach (string line in lines)
                 logLines.Add($"<ConsoleLogLevel>{logLevel}</ConsoleLogLevel><line>{line}</line>");
+        }
+
+        if (!string.IsNullOrWhiteSpace(msg))
+        {
+            string firstLine = msg.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(firstLine))
+            {
+                if (firstLine.Length > 100) firstLine = firstLine[..100] + "…";
+                int severity = (logLevel == ConsoleLogLevel.Error || logLevel == ConsoleLogLevel.Alert)
+                    ? 2
+                    : (logLevel == ConsoleLogLevel.Warn ? 1 : 0);
+                SMAPIActivityTool.ReportStartupProgress(firstLine, severity, false);
+            }
         }
     }
 

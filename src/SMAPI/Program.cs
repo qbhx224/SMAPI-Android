@@ -255,6 +255,7 @@ internal class Program
 
         // load SMAPI
 #if SMAPI_FOR_ANDROID
+        ApplyAndroidLaunchOptions(args);
         developerMode = true;
         writeToConsole = false;
         if (string.IsNullOrWhiteSpace(rawModsPath))
@@ -265,6 +266,34 @@ internal class Program
         core.RunInteractively();
 #endif
     }
+
+#if SMAPI_FOR_ANDROID
+    private static void ApplyAndroidLaunchOptions(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg.Equals("--task-budget-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double ms))
+                    AndroidSModHooks.TaskBudgetMs = Math.Clamp(ms, 1.0, 100.0);
+            }
+            else if (arg.Equals("--adb-log-limit", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int limit))
+                    AndroidLogger.MaxLogsPerSecond = Math.Max(0, limit);
+            }
+            else if (arg.Equals("--no-game-thread-orientation", StringComparison.OrdinalIgnoreCase))
+            {
+                AndroidLifecycleGuard.EnableGameThreadOrientation = false;
+            }
+            else if (arg.Equals("--game-thread-orientation", StringComparison.OrdinalIgnoreCase))
+            {
+                AndroidLifecycleGuard.EnableGameThreadOrientation = true;
+            }
+        }
+    }
+#endif
 
     /// <summary>Write an error directly to the console and exit.</summary>
     /// <param name="message">The error message to display.</param>

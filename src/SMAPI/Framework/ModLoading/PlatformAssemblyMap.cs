@@ -63,6 +63,12 @@ internal class PlatformAssemblyMap : IDisposable
                 // 用程序集名 + ".dll" 拼接（克隆到 Stardew Assemblies 的文件名）
                 string assemblyFileName = assembly.GetName().Name + ".dll";
                 string assemblyFullPath = Path.Combine(Constants.GamePath, assemblyFileName);
+                if (!File.Exists(assemblyFullPath))
+                {
+                    string internalPath = Path.Combine(EarlyConstants.InternalFilesPath, assemblyFileName);
+                    if (File.Exists(internalPath))
+                        assemblyFullPath = internalPath;
+                }
                 var module = ModuleDefinition.ReadModule(assemblyFullPath, new ReaderParameters { InMemory = true });
                 return module;
             });

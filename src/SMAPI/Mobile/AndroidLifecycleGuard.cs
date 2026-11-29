@@ -3,7 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
+using Android.App;
 using Android.OS;
+using Android.Views;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input.Touch;
@@ -36,6 +38,14 @@ internal static class AndroidLifecycleGuard
     private static long CompletedEpoch;
     private static bool ReportedFailure;
     private static bool Initialized;
+
+    /// <summary>When enabled (default), disables MonoGame's UI-thread OrientationEventListener and polls display rotation safely on the game thread every 250ms.</summary>
+    internal static bool EnableGameThreadOrientation { get; set; } = true;
+    private static int OrientationDirty = 1;
+    private static long LastOrientationPollMs;
+    private static SurfaceOrientation LastSurfaceRotation = (SurfaceOrientation)(-1);
+    private static readonly FieldInfo? ActivityOrientationListenerField = AccessTools.Field(typeof(AndroidGameActivity), "_orientationListener");
+    private static MethodInfo? CachedWindowSetOrientationMethod;
 
     /// <summary>Raised when Android app/window pause, resume, activate, or deactivate transitions occur.</summary>
     internal static event Action<AndroidLifecycleEvent>? OnLifecycleChanged;
@@ -83,7 +93,10 @@ internal static class AndroidLifecycleGuard
         PatchLifecycleTarget(harmony, AccessTools.Method(typeof(Game), "OnActivated"), lifecyclePrefix);
         PatchLifecycleTarget(harmony, AccessTools.Method(typeof(Game), "OnDeactivated"), lifecyclePrefix);
 
-        monitor?.Log("AndroidLifecycleGuard initialized (UI-thread fullscreen marshaling + pause/resume input recovery).", LogLevel.Trace);
+        if (EnableGameThreadOrientation)
+            DisableUiOrientationListener();
+
+        monitor?.Log($"AndroidLifecycleGuard initialized (UI-thread fullscreen marshaling + pause/resume input recovery + gameThreadOrientation={EnableGameThreadOrientation}).", LogLevel.Trace);
     }
 
     private static void PatchLifecycleTarget(Harmony harmony, MethodInfo? target, MethodInfo? prefix)
@@ -132,6 +145,15 @@ internal static class AndroidLifecycleGuard
             _ => null
         };
 
+        if (evt == AndroidLifecycleEvent.AppResume || evt == AndroidLifecycleEvent.WindowActivated)
+        {
+            if (EnableGameThreadOrientation)
+            {
+                DisableUiOrientationListener();
+                Interlocked.Exchange(ref OrientationDirty, 1);
+            }
+        }
+
         if (evt.HasValue && OnLifecycleChanged is { } handlers)
         {
             foreach (Delegate handler in handlers.GetInvocationList())
@@ -154,6 +176,9 @@ internal static class AndroidLifecycleGuard
     /// </summary>
     internal static void ProcessPendingRecovery()
     {
+        if (EnableGameThreadOrientation)
+            PollOrientationOnGameThread();
+
         long targetEpoch = Volatile.Read(ref RequestedEpoch);
         if (targetEpoch == Volatile.Read(ref CompletedEpoch))
             return;
@@ -205,5 +230,59 @@ internal static class AndroidLifecycleGuard
 
         if (PinchTouchField?.GetValue(state) is Array pinch)
             Array.Clear(pinch, 0, pinch.Length);
+    }
+
+    private static void DisableUiOrientationListener()
+    {
+        try
+        {
+            Activity? act = SMAPIActivityTool.MainActivity;
+            if (act is null || ActivityOrientationListenerField is null)
+                return;
+            if (ActivityOrientationListenerField.GetValue(act) is OrientationEventListener listener)
+                listener.Disable();
+        }
+        catch { }
+    }
+
+    private static void PollOrientationOnGameThread()
+    {
+        long now = System.Environment.TickCount64;
+        bool forced = Interlocked.Exchange(ref OrientationDirty, 0) == 1;
+        if (!forced && now - Volatile.Read(ref LastOrientationPollMs) < 250)
+            return;
+        Volatile.Write(ref LastOrientationPollMs, now);
+
+        Activity? act = SMAPIActivityTool.MainActivity;
+        if (act is null || act.IsDestroyed || act.IsFinishing)
+            return;
+
+        if (SGameRunner.instance is not Game game || game.Window is null)
+            return;
+
+        try
+        {
+            Display? display = act.WindowManager?.DefaultDisplay;
+            if (display is null)
+                return;
+
+            SurfaceOrientation rot = display.Rotation;
+            if (!forced && rot == LastSurfaceRotation)
+                return;
+            LastSurfaceRotation = rot;
+
+            DisplayOrientation dispOrientation = rot switch
+            {
+                SurfaceOrientation.Rotation90 => DisplayOrientation.LandscapeLeft,
+                SurfaceOrientation.Rotation270 => DisplayOrientation.LandscapeRight,
+                _ => DisplayOrientation.LandscapeLeft
+            };
+
+            CachedWindowSetOrientationMethod ??= game.Window.GetType().GetMethod(
+                "SetOrientation",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            CachedWindowSetOrientationMethod?.Invoke(game.Window, new object[] { dispOrientation, false });
+        }
+        catch { }
     }
 }

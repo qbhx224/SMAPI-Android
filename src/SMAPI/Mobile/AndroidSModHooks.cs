@@ -17,6 +17,8 @@ namespace StardewModdingAPI.Mobile;
 [HarmonyPatch]
 internal static class AndroidSModHooks
 {
+    internal static double TaskBudgetMs { get; set; } = 8.0;
+
     static IMonitor Monitor => SCore.Instance.SMAPIMonitor;
 
     internal static void Init()
@@ -67,10 +69,6 @@ internal static class AndroidSModHooks
             stopwatch.Stop();
             runTaskOnMainThreadCount++;
             runTaskOnMainThreadTotalTime += stopwatch.Elapsed.TotalMilliseconds;
-            if (shouldShowLogTask)
-            {
-                Monitor.Log($"Done taskOnMainThread: '{task.name}' in {stopwatch.Elapsed.TotalMilliseconds}ms");
-            }
 
             //debug
             if (runTaskOnMainThreadTotalTime > 2000)
@@ -79,9 +77,8 @@ internal static class AndroidSModHooks
                     $"it's very long time in {runTaskOnMainThreadTotalTime:F3}ms", LogLevel.Warn);
             }
 
-            //limit run task
-            //maybe 1-2 frame, or 16ms or 32ms
-            if (runTaskOnMainThreadTotalTime > 32)
+            //limit run task per frame (configurable via --task-budget-ms, default 8ms)
+            if (runTaskOnMainThreadTotalTime > TaskBudgetMs)
             {
                 break;
             }

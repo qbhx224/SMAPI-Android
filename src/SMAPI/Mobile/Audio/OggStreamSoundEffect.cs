@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Threading;
 using Microsoft.Xna.Framework.Audio;
 using NVorbis;
@@ -7,6 +8,12 @@ using HarmonyLib;
 
 namespace StardewModdingAPI.Mobile.Facade;
 
+internal readonly struct OggStreamMetadata(int sampleRate, AudioChannels channels, long totalSamplesPerChannel)
+{
+    public int SampleRate { get; } = sampleRate;
+    public AudioChannels Channels { get; } = channels;
+    public long TotalSamplesPerChannel { get; } = totalSamplesPerChannel;
+}
 
 public class OggStreamSoundEffect : SoundEffect
 {
@@ -15,6 +22,8 @@ public class OggStreamSoundEffect : SoundEffect
     private const int BytesPerSample = 2;
 
     private const int BufferSamples = 8192;
+
+    private static readonly ConcurrentDictionary<(string FullPath, long Length, long LastWriteUtcTicks), Lazy<OggStreamMetadata>> MetadataCache = new();
 
     private string OggFileName;
 
@@ -33,16 +42,40 @@ public class OggStreamSoundEffect : SoundEffect
     }
 
     public static OggStreamSoundEffect CreateOggStreamFromFileName(string oggFileName)
+        => CreateFromMetadata(oggFileName, ProbeMetadata(oggFileName));
+
+    internal static OggStreamMetadata ProbeMetadata(string oggFileName)
+    {
+        var file = new FileInfo(Path.GetFullPath(oggFileName));
+        if (!file.Exists)
+            throw new FileNotFoundException("Audio file not found.", file.FullName);
+
+        var key = (file.FullName, file.Length, file.LastWriteTimeUtc.Ticks);
+        var metadata = MetadataCache.GetOrAdd(key, static fileKey => new Lazy<OggStreamMetadata>(() =>
+        {
+            using var reader = new VorbisReader(fileKey.FullPath);
+            AudioChannels channels = reader.Channels == 2 ? AudioChannels.Stereo : AudioChannels.Mono;
+            return new OggStreamMetadata(reader.SampleRate, channels, reader.TotalSamples);
+        }));
+
+        try
+        {
+            return metadata.Value;
+        }
+        catch
+        {
+            MetadataCache.TryRemove(new(key, metadata));
+            throw;
+        }
+    }
+
+    internal static OggStreamSoundEffect CreateFromMetadata(string oggFileName, OggStreamMetadata metadata)
     {
         var ogg = AccessTools.CreateInstance<OggStreamSoundEffect>();
-        using (VorbisReader reader = new VorbisReader(oggFileName))
-        {
-            ogg.OggFileName = oggFileName;
-            ogg.TotalSamplesPerChannel = reader.TotalSamples;
-            ogg.SampleRate = reader.SampleRate;
-            ogg.Channels = ((reader.Channels != 2) ? AudioChannels.Mono : AudioChannels.Stereo);
-        }
-
+        ogg.OggFileName = oggFileName;
+        ogg.TotalSamplesPerChannel = metadata.TotalSamplesPerChannel;
+        ogg.SampleRate = metadata.SampleRate;
+        ogg.Channels = metadata.Channels;
         return ogg;
     }
 

@@ -1,0 +1,20 @@
+# NOTICE
+
+This project is an Android port based on [Pathoschild/SMAPI](https://github.com/Pathoschild/SMAPI)
+(Stardew Valley Modding API), distributed under LGPL-3.0 (see LICENSE.txt).
+
+## Architecture
+
+- Core SMAPI framework (`src/SMAPI/Framework/`, `src/SMAPI.Toolkit*/`, etc.): derived from
+  upstream Pathoschild/SMAPI (LGPL-3.0).
+- Android runtime adaptation (`src/SMAPI/AndroidRuntime/`): independently implemented
+  clean-room Android runtime, IL compatibility rewriter pipeline, audio decoding/caching
+  subsystem, lifecycle guards, and plugin host.
+- Public compatibility plugin contract (`src/SMAPI/Mobile/IMobileFixPlugin.cs`,
+  `MobileRenderStep.cs`, `SMAPIAndroidBuild.cs`): stable interface contract for external
+  compatibility plugins and the companion Android launcher.
+
+## Contact
+
+- QQ: 257141477
+- GitHub: https://github.com/qbhx224

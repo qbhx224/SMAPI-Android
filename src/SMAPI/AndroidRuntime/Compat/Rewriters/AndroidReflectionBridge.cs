@@ -61,23 +61,23 @@ public static class AndroidReflectionBridge
     }
 
     private static readonly ConcurrentDictionary<FallbackLookupKey, MethodInfo?> FallbackCache = new();
-    private static readonly ConcurrentDictionary<(Type DeclaringType, string Name), FieldInfo> FieldCache = new();
+    private static readonly ConcurrentDictionary<(Type DeclaringType, string Name, Type FieldType, bool IsStatic), FieldInfo> FieldCache = new();
 
     /// <summary>Read an instance field from rewritten mod code.</summary>
     public static T GetInstanceField<T>(object instance, Type declaringType, string fieldName)
-        => (T)GetField(declaringType, fieldName).GetValue(instance ?? throw new NullReferenceException())!;
+        => (T)GetField<T>(declaringType, fieldName, isStatic: false).GetValue(instance ?? throw new NullReferenceException())!;
 
     /// <summary>Write an instance field from rewritten mod code.</summary>
     public static void SetInstanceField<T>(object instance, T value, Type declaringType, string fieldName)
-        => GetField(declaringType, fieldName).SetValue(instance ?? throw new NullReferenceException(), value);
+        => GetField<T>(declaringType, fieldName, isStatic: false).SetValue(instance ?? throw new NullReferenceException(), value);
 
     /// <summary>Read a static field from rewritten mod code.</summary>
     public static T GetStaticField<T>(Type declaringType, string fieldName)
-        => (T)GetField(declaringType, fieldName).GetValue(null)!;
+        => (T)GetField<T>(declaringType, fieldName, isStatic: true).GetValue(null)!;
 
     /// <summary>Write a static field from rewritten mod code.</summary>
     public static void SetStaticField<T>(T value, Type declaringType, string fieldName)
-        => GetField(declaringType, fieldName).SetValue(null, value);
+        => GetField<T>(declaringType, fieldName, isStatic: true).SetValue(null, value);
 
     /// <summary>
     /// Create a reflection-backed field getter delegate without emitting a <see cref="System.Reflection.Emit.DynamicMethod"/>.
@@ -94,9 +94,18 @@ public static class AndroidReflectionBridge
         };
     }
 
-    private static FieldInfo GetField(Type declaringType, string fieldName)
-        => FieldCache.GetOrAdd((declaringType, fieldName), static key =>
-            AccessTools.Field(key.DeclaringType, key.Name) ?? throw new MissingFieldException(key.DeclaringType.FullName, key.Name));
+    private static FieldInfo GetField<T>(Type declaringType, string fieldName, bool isStatic)
+        => FieldCache.GetOrAdd((declaringType, fieldName, typeof(T), isStatic), static key =>
+        {
+            const BindingFlags visibility = BindingFlags.DeclaredOnly | BindingFlags.Public | BindingFlags.NonPublic;
+            BindingFlags flags = visibility | (key.IsStatic ? BindingFlags.Static : BindingFlags.Instance);
+            FieldInfo? field = key.DeclaringType.GetField(key.Name, flags);
+
+            if (field?.FieldType != key.FieldType || (!key.IsStatic && key.DeclaringType.IsValueType))
+                throw new MissingFieldException(key.DeclaringType.FullName, key.Name);
+
+            return field;
+        });
 
     /// <summary>Safe replacement for <see cref="Type.GetMethod(string)"/> that disambiguates <c>NetCollection&lt;T&gt;.Add</c> on Android.</summary>
     public static MethodInfo? GetMethodByName(Type? type, string name)
@@ -112,6 +121,18 @@ public static class AndroidReflectionBridge
         }
 
         return type.GetMethod(name);
+    }
+
+    /// <summary>Safe replacement for <see cref="Type.GetMethod(string, Type[])"/> that falls back to compatible Android game signatures.</summary>
+    public static MethodInfo? GetMethodByNameAndTypes(Type? type, string name, Type[]? types)
+    {
+        if (type is null)
+            return null;
+        if (types is null)
+            return type.GetMethod(name, types!);
+
+        return type.GetMethod(name, types)
+            ?? ResolveCompatibleFallback(type, name, types, generics: null, declaredOnly: false);
     }
 
     /// <summary>
@@ -197,13 +218,33 @@ public static class AndroidReflectionBridge
             ?? ResolveCompatibleFallback(type, name, parameters, generics, declaredOnly: false);
     }
 
+    /// <summary>Resolve an Android-compatible game method fallback when exact reflection/Harmony lookup returns <c>null</c>.</summary>
+    internal static MethodInfo? ResolveCompatibleMethod(Type? type, string name, Type[]? parameters, bool declaredOnly)
+        => ResolveCompatibleFallback(type, name, parameters, generics: null, declaredOnly);
+
     private static MethodInfo? ResolveCompatibleFallback(Type? type, string name, Type[]? parameters, Type[]? generics, bool declaredOnly)
     {
-        if (type is null || parameters is null || (generics is not null && generics.Length != 0))
+        if (type is null || (generics is not null && generics.Length != 0))
             return null;
 
         string? asmName = type.Assembly.GetName().Name;
         if (asmName is not ("StardewValley" or "Stardew Valley"))
+            return null;
+
+        // PC 1.6.9+ renamed CarpenterMenu.setNewActiveBlueprint() to SetNewActiveBlueprint(int / BlueprintEntry).
+        if (string.Equals(name, "SetNewActiveBlueprint", StringComparison.Ordinal)
+            && string.Equals(type.FullName, "StardewValley.Menus.CarpenterMenu", StringComparison.Ordinal))
+        {
+            return type.GetMethod(
+                "setNewActiveBlueprint",
+                BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null
+            );
+        }
+
+        if (parameters is null)
             return null;
 
         FallbackLookupKey key = new(type, name, parameters, declaredOnly);

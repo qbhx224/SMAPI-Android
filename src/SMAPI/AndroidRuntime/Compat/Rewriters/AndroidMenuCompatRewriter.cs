@@ -8,6 +8,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Code = Mono.Cecil.Cil.Code;
 using Netcode;
 using StardewModdingAPI.Framework.ModLoading.Framework;
 using StardewValley;
@@ -197,66 +198,40 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
     /// <inheritdoc />
     public override bool Handle(ModuleDefinition module, ILProcessor cil, Instruction instruction)
     {
-        if (instruction.Operand is FieldReference field)
+        if (RewriteHelper.AsFieldReference(instruction) is { } field)
         {
-            if (field.DeclaringType.FullName == MenuWithInventoryFullName && field.Name == "hoverAmount")
+            bool read = instruction.OpCode == CecilOpCodes.Ldfld;
+            MethodInfo? accessor = (field.DeclaringType.FullName, field.Name) switch
             {
-                if (instruction.OpCode == CecilOpCodes.Ldfld)
-                {
-                    instruction.OpCode = CecilOpCodes.Call;
-                    instruction.Operand = module.ImportReference(MenuWithInventoryGetHoverAmountMethod);
-                    this.Phrases.Add("MenuWithInventory.hoverAmount (get)");
-                    return this.MarkRewritten();
-                }
+                (MenuWithInventoryFullName, "hoverAmount") => read ? MenuWithInventoryGetHoverAmountMethod : MenuWithInventorySetHoverAmountMethod,
+                (CraftingPageFullName, "trashCan") => read ? CraftingPageGetTrashCanMethod : CraftingPageSetTrashCanMethod,
+                _ => null
+            };
 
-                if (instruction.OpCode == CecilOpCodes.Stfld)
-                {
-                    instruction.OpCode = CecilOpCodes.Call;
-                    instruction.Operand = module.ImportReference(MenuWithInventorySetHoverAmountMethod);
-                    this.Phrases.Add("MenuWithInventory.hoverAmount (set)");
-                    return this.MarkRewritten();
-                }
-            }
-            else if (field.DeclaringType.FullName == CraftingPageFullName && field.Name == "trashCan")
+            if (accessor is not null && RewriteHelper.TryRewriteFieldAccess(instruction, field, module.ImportReference(accessor)))
             {
-                if (instruction.OpCode == CecilOpCodes.Ldfld)
-                {
-                    instruction.OpCode = CecilOpCodes.Call;
-                    instruction.Operand = module.ImportReference(CraftingPageGetTrashCanMethod);
-                    this.Phrases.Add("CraftingPage.trashCan (get)");
-                    return this.MarkRewritten();
-                }
-
-                if (instruction.OpCode == CecilOpCodes.Stfld)
-                {
-                    instruction.OpCode = CecilOpCodes.Call;
-                    instruction.Operand = module.ImportReference(CraftingPageSetTrashCanMethod);
-                    this.Phrases.Add("CraftingPage.trashCan (set)");
-                    return this.MarkRewritten();
-                }
-            }
-        }
-        else if (instruction.Operand is MethodReference method && (instruction.OpCode == CecilOpCodes.Call || instruction.OpCode == CecilOpCodes.Callvirt))
-        {
-            if (method.DeclaringType.FullName == InventoryMenuFullName
-                && method.Name == "SetPosition"
-                && method.Parameters.Count == 2
-                && method.Parameters[0].ParameterType.FullName == "System.Int32"
-                && method.Parameters[1].ParameterType.FullName == "System.Int32")
-            {
-                instruction.OpCode = CecilOpCodes.Call;
-                instruction.Operand = module.ImportReference(InventoryMenuSetPositionMethod);
-                this.Phrases.Add("InventoryMenu.SetPosition");
+                this.Phrases.Add($"{field.DeclaringType.Name}.{field.Name} ({(read ? "get" : "set")})");
                 return this.MarkRewritten();
             }
-
-            if (method.DeclaringType.FullName == MultiplayerFullName
-                && method.Name == "farmerRoots"
-                && method.Parameters.Count == 0)
+        }
+        else if (instruction.OpCode.Code is Code.Call or Code.Callvirt && instruction.Operand is MethodReference method)
+        {
+            MethodInfo? adapter = (method.DeclaringType.FullName, method.Name) switch
             {
+                (InventoryMenuFullName, "SetPosition") => InventoryMenuSetPositionMethod,
+                (MultiplayerFullName, "farmerRoots") => MultiplayerFarmerRootsMethod,
+                _ => null
+            };
+
+            if (adapter is not null && method.HasThis && !RewriteHelper.HasCallPrefix(instruction, Code.Constrained))
+            {
+                MethodReference target = module.ImportReference(adapter);
+                if (!RewriteHelper.HasStaticAdapterSignature(method, target))
+                    return false;
+
                 instruction.OpCode = CecilOpCodes.Call;
-                instruction.Operand = module.ImportReference(MultiplayerFarmerRootsMethod);
-                this.Phrases.Add("Multiplayer.farmerRoots");
+                instruction.Operand = target;
+                this.Phrases.Add($"{method.DeclaringType.Name}.{method.Name}");
                 return this.MarkRewritten();
             }
         }

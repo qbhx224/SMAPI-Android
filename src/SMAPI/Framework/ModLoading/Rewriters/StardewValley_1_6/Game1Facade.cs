@@ -15,7 +15,6 @@ public class Game1Facade : Game1, IRewriteFacade
     /*********
     ** Accessors
     *********/
-    public bool gamePadControlsImplemented { get; set; }              // never used
     public static bool menuUp { get; set; }                           // mostly unused and always false
     public static Color morningColor { get; set; } = Color.LightBlue; // never used
     public static IList<GameLocation> locations => game1._locations;         // make like PC
@@ -24,6 +23,14 @@ public class Game1Facade : Game1, IRewriteFacade
     /*********
     ** Public methods
     *********/
+    public static bool GetGamePadControlsImplemented(Game1 game) => GetGamePadControlsImplemented();
+
+    public static void SetGamePadControlsImplemented(Game1 game, bool value) => SetGamePadControlsImplemented(value);
+
+    public static bool GetGamePadControlsImplemented() => false;
+
+    public static void SetGamePadControlsImplemented(bool value) { }
+
     public static bool canHaveWeddingOnDay(int day, string season)
     {
         return Utility.TryParseEnum(season, out Season parsedSeason)

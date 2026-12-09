@@ -7,6 +7,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using StardewModdingAPI.Framework.ModLoading.Framework;
 
 namespace Microsoft.Xna.Framework
 {
@@ -24,6 +25,9 @@ namespace Microsoft.Xna.Framework
 
 namespace StardewValley
 {
+    /// <summary>Desktop keyboard event delegate for Android mod compatibility.</summary>
+    public delegate void KeyEventHandler(object sender, KeyEventArgs args);
+
     /// <summary>Desktop Stardew Valley keyboard event args shim for Android mod compatibility.</summary>
     public class KeyEventArgs : EventArgs
     {
@@ -82,8 +86,12 @@ namespace StardewModdingAPI.AndroidRuntime.Compat.Shims
             if (method.FullName is not (WindowAddKeyDown or WindowRemoveKeyDown or WindowAddKeyUp or WindowRemoveKeyUp))
                 return false;
 
+            MethodReference target = module.ImportReference(IgnoreWindowKeyEventMethod);
+            if (!method.HasThis || !RewriteHelper.HasStaticAdapterSignature(method, target))
+                return false;
+
             instruction.OpCode = OpCodes.Call;
-            instruction.Operand = module.ImportReference(IgnoreWindowKeyEventMethod);
+            instruction.Operand = target;
             return true;
         }
 
@@ -93,20 +101,9 @@ namespace StardewModdingAPI.AndroidRuntime.Compat.Shims
             // consume both stack arguments cleanly without corrupting the evaluation stack.
         }
 
-        internal static bool TryRewriteKeyboardInput(MethodReference method, ModuleDefinition module, ILProcessor cil, Instruction instruction)
+        /// <summary>Consume a desktop keyboard event subscription on Android.</summary>
+        public static void IgnoreKeyboardKeyEvent(StardewValley.KeyEventHandler handler)
         {
-            if (!method.FullName.Contains("add_KeyDown", StringComparison.Ordinal)
-                && !method.FullName.Contains("remove_KeyDown", StringComparison.Ordinal))
-                return false;
-
-            instruction.OpCode = OpCodes.Nop;
-            instruction.Operand = null;
-            return true;
-        }
-
-        public static void IgnoreKeyEventHandlerCtor(object sender, IntPtr ptr)
-        {
-            // No-op shim for desktop StardewValley.KeyEventHandler delegate constructor references.
         }
     }
 }

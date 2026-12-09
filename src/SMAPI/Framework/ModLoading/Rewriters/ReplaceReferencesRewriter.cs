@@ -61,6 +61,16 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
     /// <summary>The new members to reference, indexed by the old member's full name.</summary>
     private readonly Dictionary<string, MemberInfo> MemberMap = new();
 
+    private readonly Dictionary<(string Signature, bool IsStatic), (MethodInfo Getter, MethodInfo Setter)> FieldAccessMap = new();
+    private readonly Dictionary<string, BaseConstructor> BaseConstructors = new();
+
+    private sealed record BaseConstructor(
+        ConstructorInfo Target,
+        int[] ArgumentOrder,
+        (int Argument, MethodInfo Method)? Conversion,
+        (MethodInfo Method, int[] Arguments)? Initialize
+    );
+
 
     /*********
     ** Public methods
@@ -182,6 +192,60 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
 
         // add mapping
         return this.MapMember(fromFullName, toProperty, "field-to-property");
+    }
+
+    /// <summary>Map ordinary field reads and writes to typed static bridges.</summary>
+    public ReplaceReferencesRewriter MapFieldAccess(string fromFullName, MethodInfo getter, MethodInfo setter, bool isStatic = false)
+    {
+        this.FieldAccessMap.Add((fromFullName, isStatic), (getter, setter));
+        return this;
+    }
+
+    /// <summary>Adapt a legacy base constructor call to a native constructor. An argument index of -1 loads the native default.</summary>
+    public ReplaceReferencesRewriter MapBaseConstructor(
+        Type type, Type[] legacyParameters, Type[] nativeParameters, int[] argumentOrder,
+        (int Argument, MethodInfo Method)? conversion = null,
+        (MethodInfo Method, int[] Arguments)? initialize = null)
+    {
+        ConstructorInfo target = type.GetConstructor(nativeParameters)
+            ?? throw new InvalidOperationException($"Missing native constructor on {type.FullName}.");
+        ParameterInfo[] parameters = target.GetParameters();
+        if (argumentOrder.Length != parameters.Length)
+            throw new ArgumentException("The argument order must match the native constructor's parameter count.", nameof(argumentOrder));
+
+        for (int i = 0; i < argumentOrder.Length; i++)
+        {
+            int index = argumentOrder[i];
+            if (index == -1 && parameters[i].IsOptional)
+                continue;
+
+            if (index < 0 || index >= legacyParameters.Length)
+                throw new ArgumentException("Invalid native constructor argument index.", nameof(argumentOrder));
+
+            Type argumentType = legacyParameters[index];
+            if (conversion is { } adapter && adapter.Argument == index)
+            {
+                Type[] inputs = adapter.Method.GetParameters().Select(parameter => parameter.ParameterType).ToArray();
+                if (adapter.Method.IsStatic ? !inputs.SequenceEqual([argumentType]) : inputs.Length != 0 || adapter.Method.DeclaringType != argumentType)
+                    throw new ArgumentException("The conversion must accept the legacy constructor argument.", nameof(conversion));
+                argumentType = adapter.Method.ReturnType;
+            }
+            if (argumentType != nativeParameters[i])
+                throw new ArgumentException("The argument type must match the native constructor parameter.", nameof(argumentOrder));
+        }
+
+        if (initialize is { } initializer)
+        {
+            ParameterInfo[] inputs = initializer.Method.GetParameters();
+            if (!initializer.Method.IsStatic || initializer.Method.ReturnType != typeof(void)
+                || inputs.Length != initializer.Arguments.Length + 1 || !inputs[0].ParameterType.IsAssignableFrom(type)
+                || !inputs.Skip(1).Select(parameter => parameter.ParameterType).SequenceEqual(initializer.Arguments.Select(index => legacyParameters[index])))
+                throw new ArgumentException("The initializer must accept the native instance and the selected legacy arguments.", nameof(initialize));
+        }
+
+        string signature = $"System.Void {this.FormatCecilType(type)}::.ctor({string.Join(",", legacyParameters.Select(this.FormatCecilType))})";
+        this.BaseConstructors.Add(signature, new BaseConstructor(target, argumentOrder, conversion, initialize));
+        return this;
     }
 
     /// <summary>Rewrite method references to point to another method with the same signature.</summary>
@@ -315,6 +379,21 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
         if (instruction.Operand is not MemberReference fromMember)
             return false;
 
+        if (fromMember is MethodReference { Name: ".ctor", HasThis: true } baseConstructor && instruction.OpCode == OpCodes.Call)
+        {
+            return this.BaseConstructors.TryGetValue(baseConstructor.FullName, out BaseConstructor? adapter)
+                && RewriteBaseConstructor(module, cil, instruction, baseConstructor, adapter)
+                && this.OnRewritten(baseConstructor, "base constructor");
+        }
+
+        if (RewriteHelper.AsFieldReference(instruction) is { } field
+            && this.FieldAccessMap.TryGetValue((field.FullName, instruction.OpCode.Code is Code.Ldsfld or Code.Stsfld), out var accessors))
+        {
+            MethodInfo accessor = instruction.OpCode.Code is Code.Ldfld or Code.Ldsfld ? accessors.Getter : accessors.Setter;
+            return RewriteHelper.TryRewriteFieldAccess(instruction, field, module.ImportReference(accessor))
+                && this.OnRewritten(field, "field");
+        }
+
         // get target member
         if (!this.MemberMap.TryGetValue(fromMember.FullName, out MemberInfo? mappedToMethod))
         {
@@ -332,27 +411,23 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
                 return false;
         }
 
-#if SMAPI_FOR_ANDROID
-        // apply options
-        //if (fromMember.Resolve() is not null)
-        //{
-        //    Console.WriteLine("from member map: " + fromMember.FullName);
-        //    Console.WriteLine("map type: " + mappedToMethod);
-        //    Console.WriteLine("resolve failed");
-        //    return false;
-        //}
-#endif
-
         // apply
         switch (mappedToMethod)
         {
             // constructor
-            case ConstructorInfo toConstructor:
+            case ConstructorInfo toConstructor when fromMember is MethodReference constructor:
+                if (instruction.OpCode != OpCodes.Newobj || constructor.Name != ".ctor" || !constructor.HasThis
+                    || !RewriteHelper.HasMatchingSignature(toConstructor, constructor))
+                    return false;
+
                 instruction.Operand = module.ImportReference(toConstructor);
                 return this.OnRewritten(fromMember, "constructor");
 
             // method
-            case MethodInfo toMethod:
+            case MethodInfo toMethod when fromMember is MethodReference fromMethod:
+                if (instruction.OpCode.Code is not (Code.Call or Code.Callvirt or Code.Newobj or Code.Ldftn))
+                    return false;
+
                 // resolve generic method to a specific implementation
                 if (toMethod.DeclaringType?.IsGenericTypeDefinition is true && fromMember.DeclaringType is GenericInstanceType generic)
                 {
@@ -375,37 +450,27 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
                     toMethod = newMethod;
                 }
 
-                // rewrite
-                instruction.Operand = module.ImportReference(toMethod);
+                return RewriteMethod(module, instruction, fromMethod, toMethod)
+                    && this.OnRewritten(fromMethod, "method");
 
-                if (instruction.OpCode == OpCodes.Newobj) // rewriting constructor to static method
-                    instruction.OpCode = OpCodes.Call;
+            case FieldInfo toField when fromMember is FieldReference fromField:
+                if (instruction.OpCode.Code is not (Code.Ldfld or Code.Ldflda or Code.Stfld or Code.Ldsfld or Code.Ldsflda or Code.Stsfld)
+                    || toField.IsStatic != (instruction.OpCode.Code is Code.Ldsfld or Code.Ldsflda or Code.Stsfld)
+                    || !RewriteHelper.IsSameType(toField.FieldType, fromField.FieldType)
+                    || (!toField.IsStatic && fromField.DeclaringType.IsValueType != toField.DeclaringType!.IsValueType))
+                    return false;
 
-                return this.OnRewritten(fromMember, "method");
-
-            // field
-            case FieldInfo toField:
                 instruction.Operand = module.ImportReference(toField);
-                return this.OnRewritten(fromMember, "field");
+                return this.OnRewritten(fromField, "field");
 
-            // field to property
-            // (property-to-property is handled as a method)
-            case PropertyInfo toProperty:
-                {
-                    MethodInfo? toPropMethod = null;
-                    if (instruction.OpCode == OpCodes.Ldfld || instruction.OpCode == OpCodes.Ldsfld)
-                        toPropMethod = toProperty.GetMethod;
-                    else if (instruction.OpCode == OpCodes.Stfld || instruction.OpCode == OpCodes.Stsfld)
-                        toPropMethod = toProperty.SetMethod;
+            case PropertyInfo toProperty when RewriteHelper.AsFieldReference(instruction) is { } fromField:
+                MethodInfo? accessor = instruction.OpCode.Code is Code.Ldfld or Code.Ldsfld ? toProperty.GetMethod : toProperty.SetMethod;
+                if (accessor is not { IsPublic: true })
+                    return false;
 
-                    if (toPropMethod is not null)
-                    {
-                        instruction.OpCode = OpCodes.Call;
-                        instruction.Operand = module.ImportReference(toPropMethod);
-                        return this.OnRewritten(fromMember, "field");
-                    }
-                }
-                break;
+                return RewriteHelper.TryRewriteFieldAccess(instruction, fromField, module.ImportReference(accessor),
+                        allowFacadeReceiver: HasFieldlessFacadeReceiver(accessor.DeclaringType!, fromField.DeclaringType))
+                    && this.OnRewritten(fromField, "field");
         }
 
         return false;
@@ -415,6 +480,146 @@ internal class ReplaceReferencesRewriter : BaseInstructionHandler
     /*********
     ** Private methods
     *********/
+    private static bool RewriteBaseConstructor(ModuleDefinition module, ILProcessor cil, Instruction instruction, MethodReference source, BaseConstructor adapter)
+    {
+        MethodDefinition caller = cil.Body.Method;
+        if (source.ExplicitThis || source.CallingConvention != MethodCallingConvention.Default
+            || !caller.IsConstructor || caller.IsStatic || caller.DeclaringType.BaseType is not { } baseType
+            || !RewriteHelper.IsSameType(baseType, source.DeclaringType)
+            || instruction.Previous?.OpCode.OpCodeType == OpCodeType.Prefix)
+            return false;
+
+        MethodReference target = module.ImportReference(adapter.Target);
+        ParameterInfo[] parameters = adapter.Target.GetParameters();
+        VariableDefinition[] arguments = source.Parameters.Select(parameter => new VariableDefinition(parameter.ParameterType)).ToArray();
+        List<VariableDefinition> defaultLocals = new();
+        List<Instruction> replacement = new();
+
+        // Spill only the arguments. The uninitialized receiver is consumed by its native base constructor.
+        for (int i = arguments.Length - 1; i >= 0; i--)
+            replacement.Add(cil.Create(OpCodes.Stloc, arguments[i]));
+
+        for (int i = 0; i < adapter.ArgumentOrder.Length; i++)
+        {
+            int index = adapter.ArgumentOrder[i];
+            if (index < 0)
+            {
+                ParameterDefinition parameter = new(target.Parameters[i].ParameterType) { Constant = parameters[i].DefaultValue };
+                if (!RewriteHelper.TryLoadDefault(module, parameter, replacement, defaultLocals))
+                    return false;
+            }
+            else
+            {
+                replacement.Add(cil.Create(OpCodes.Ldloc, arguments[index]));
+                if (adapter.Conversion is { } conversion && conversion.Argument == index)
+                    replacement.Add(cil.Create(conversion.Method.IsStatic ? OpCodes.Call : OpCodes.Callvirt, module.ImportReference(conversion.Method)));
+            }
+        }
+        replacement.Add(cil.Create(OpCodes.Call, target));
+
+        if (adapter.Initialize is { } initializer)
+        {
+            replacement.Add(cil.Create(OpCodes.Ldarg_0));
+            foreach (int index in initializer.Arguments)
+                replacement.Add(cil.Create(OpCodes.Ldloc, arguments[index]));
+            replacement.Add(cil.Create(OpCodes.Call, module.ImportReference(initializer.Method)));
+        }
+
+        foreach (VariableDefinition local in arguments.Concat(defaultLocals))
+            cil.Body.Variables.Add(local);
+        RewriteHelper.ReplaceWithSequence(cil, instruction, replacement);
+        return true;
+    }
+
+    private static bool RewriteMethod(ModuleDefinition module, Instruction instruction, MethodReference source, MethodInfo method)
+    {
+        MethodReference target = module.ImportReference(method);
+        if (instruction.OpCode == OpCodes.Newobj)
+        {
+            if (source.Name != ".ctor" || !source.HasThis || source.ReturnType.MetadataType != MetadataType.Void
+                || source.ExplicitThis || source.CallingConvention != MethodCallingConvention.Default
+                || !method.IsStatic || target.HasGenericParameters || target.Parameters.Count != source.Parameters.Count
+                || !RewriteHelper.ParametersMatch(source, target)
+                || !RewriteHelper.IsSameType(target.ReturnType, source.DeclaringType))
+                return false;
+
+            instruction.OpCode = OpCodes.Call;
+            instruction.Operand = target;
+            return true;
+        }
+
+        if (source.Name is ".ctor" or ".cctor" || source.ExplicitThis || target.ExplicitThis
+            || source.CallingConvention != target.CallingConvention || (instruction.OpCode == OpCodes.Callvirt && !source.HasThis))
+            return false;
+
+        OpCode opcode = instruction.OpCode;
+        if (source.HasThis && !target.HasThis)
+        {
+            if (instruction.OpCode == OpCodes.Ldftn || RewriteHelper.HasCallPrefix(instruction, Code.Constrained)
+                || !RewriteHelper.HasStaticAdapterSignature(source, target))
+                return false;
+
+            opcode = OpCodes.Call;
+        }
+        else if (source.HasThis != target.HasThis || source.Parameters.Count != target.Parameters.Count)
+            return false;
+        else if (!source.ContainsGenericParameter && !target.ContainsGenericParameter
+            && (!RewriteHelper.IsSameType(source.ReturnType, target.ReturnType) || !RewriteHelper.ParametersMatch(source, target)))
+            return false;
+        else if (source.HasThis)
+        {
+            // A function pointer or constrained call needs a receiver compatible with the actual declaring type.
+            bool sameReceiver = RewriteHelper.IsSameType(source.DeclaringType, target.DeclaringType);
+            if (!sameReceiver && (instruction.OpCode == OpCodes.Ldftn || RewriteHelper.HasCallPrefix(instruction, Code.Constrained)))
+                return false;
+
+            if (method.IsVirtual && !sameReceiver)
+            {
+                MethodInfo nativeSlot = method.GetBaseDefinition();
+                if (nativeSlot != method && RewriteHelper.IsSameType(nativeSlot.DeclaringType!, source.DeclaringType))
+                    target = module.ImportReference(nativeSlot);
+                else if (HasFieldlessFacadeReceiver(method.DeclaringType!, source.DeclaringType))
+                    opcode = OpCodes.Call;
+                else
+                    return false;
+            }
+        }
+
+        if (source is GenericInstanceMethod generic)
+        {
+            if (target.GenericParameters.Count != generic.GenericArguments.Count)
+                return false;
+
+            GenericInstanceMethod closed = new(target);
+            foreach (TypeReference argument in generic.GenericArguments)
+                closed.GenericArguments.Add(argument);
+            target = closed;
+        }
+        else if (target.HasGenericParameters && instruction.OpCode != OpCodes.Ldftn)
+            return false;
+
+        instruction.OpCode = opcode;
+        instruction.Operand = target;
+        return true;
+    }
+
+    private static bool HasFieldlessFacadeReceiver(Type facade, TypeReference receiver)
+    {
+        if (receiver.IsValueType)
+            return false;
+
+        for (Type? type = facade; type is not null && typeof(IRewriteFacade).IsAssignableFrom(type); type = type.BaseType)
+        {
+            if (type.GetFields(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Length != 0)
+                return false;
+
+            if (type.BaseType is { } parent && RewriteHelper.IsSameType(parent, receiver))
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>Add a member to replace.</summary>
     /// <param name="fromFullName">The full member name, like <c>Microsoft.Xna.Framework.Vector2 StardewValley.Character::getTileLocation()</c>.</param>
     /// <param name="toMember">The new member to reference.</param>

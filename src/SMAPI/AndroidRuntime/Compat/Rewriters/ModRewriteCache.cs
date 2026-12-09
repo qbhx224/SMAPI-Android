@@ -73,6 +73,7 @@ internal static class ModRewriteCache
             StringBuilder sb = new(512);
             sb.Append("v").Append(FormatVersion);
             sb.Append("|smapi=").Append(Constants.ApiVersionForAndroid);
+            sb.Append("|smapiMvid=").Append(typeof(ModRewriteCache).Module.ModuleVersionId);
             sb.Append("|rw=").Append(rewriteMods ? '1' : '0');
             sb.Append("|pm=").Append(paranoidMode ? '1' : '0');
             sb.Append("|rules=").Append(AndroidCompatRewriterPipeline.GetRulesSignature());

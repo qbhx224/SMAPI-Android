@@ -1,9 +1,11 @@
 #if SMAPI_FOR_ANDROID
+using System;
 using System.Diagnostics;
 using System.Reflection;
 using HarmonyLib;
 using StardewModdingAPI.Framework;
 using StardewModdingAPI.AndroidRuntime.Audio;
+using StardewModdingAPI.Internal;
 using StardewValley;
 
 namespace StardewModdingAPI.AndroidRuntime.Loading;
@@ -63,10 +65,36 @@ internal static class AndroidContentBootGate
         if (contentDone && soundsDone && serializersDone && customContentFinished)
         {
             IncrementalDoneField.SetValue(null, true);
-            State = ContentState.Loaded;
             SGame.LoadContentEnumerator = null;
-            AfterLoadContentMethod.Invoke(Game1.game1, null);
-            (SGame.game1 as SGame)?.OnAndroidContentLoaded();
+            try
+            {
+                AfterLoadContentMethod.Invoke(Game1.game1, null);
+            }
+            catch (Exception ex)
+            {
+                Exception cause = (ex as TargetInvocationException)?.InnerException ?? ex;
+                SCore.Instance.SMAPIMonitor.Log($"Android Game1.AfterLoadContent failed: {cause.GetLogSummary()}", LogLevel.Error);
+
+                if (Game1.gameMode == 0)
+                {
+                    try
+                    {
+                        if (Game1.activeClickableMenu is null)
+                            Game1.setGameMode(0);
+
+                        Game1.loadTitleTexture();
+                    }
+                    catch (Exception recoveryError)
+                    {
+                        SCore.Instance.SMAPIMonitor.Log($"Android title screen recovery failed: {recoveryError.GetLogSummary()}", LogLevel.Error);
+                    }
+                }
+            }
+            finally
+            {
+                State = ContentState.Loaded;
+                (SGame.game1 as SGame)?.OnAndroidContentLoaded();
+            }
         }
     }
 }

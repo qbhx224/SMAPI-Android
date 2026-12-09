@@ -33,7 +33,12 @@ internal class HeuristicMethodRewriter : BaseInstructionHandler
     {
         // get method ref
         MethodReference? methodRef = RewriteHelper.AsMethodReference(instruction);
-        if (methodRef == null || !this.ShouldValidate(methodRef.DeclaringType))
+        if (methodRef is null || !this.ShouldValidate(methodRef.DeclaringType)
+            || methodRef is MethodSpecification || methodRef.HasGenericParameters
+            || methodRef.DeclaringType is GenericInstanceType || methodRef.DeclaringType.HasGenericParameters
+            || methodRef.ExplicitThis || methodRef.CallingConvention != MethodCallingConvention.Default
+            || (instruction.OpCode == OpCodes.Callvirt && !methodRef.HasThis)
+            || (instruction.OpCode == OpCodes.Newobj && (!methodRef.HasThis || methodRef.Name != ".ctor")))
             return false;
 
         // skip if not broken
@@ -50,48 +55,40 @@ internal class HeuristicMethodRewriter : BaseInstructionHandler
         MethodDefinition? method = null;
         foreach (MethodDefinition match in type.Methods)
         {
-            if (match.Name != methodRef.Name)
+            if (match.Name != methodRef.Name
+                || match.HasThis != methodRef.HasThis
+                || match.ExplicitThis != methodRef.ExplicitThis
+                || match.CallingConvention != methodRef.CallingConvention
+                || match.HasGenericParameters
+                || !RewriteHelper.IsSameType(match.ReturnType, methodRef.ReturnType)
+                || !(match.IsPublic || (match.IsConstructor && (match.IsFamily || match.IsFamilyOrAssembly)
+                    && instruction.OpCode == OpCodes.Call && cil.Body.Method.DeclaringType.BaseType?.FullName == type.FullName))
+                || firstMissingIndex >= match.Parameters.Count
+                || !RewriteHelper.ParametersMatch(methodRef, match)
+                || !this.RemainingParametersAreOptional(match.Parameters, startAt: firstMissingIndex))
                 continue;
 
-            // reference matches initial parameters of definition
-            if (firstMissingIndex >= match.Parameters.Count || !this.InitialParametersMatch(methodRef, match))
-                continue;
-
-            // all remaining parameters in definition are optional
-            if (!this.RemainingParametersAreOptional(match.Parameters, startAt: firstMissingIndex))
-                continue;
+            if (method is not null)
+                return false;
 
             method = match;
-            break;
         }
-        if (method == null)
+        if (method is null)
             return false;
 
-        // get instructions to inject parameter values
-        Instruction[] loadInstructions = new Instruction[method.Parameters.Count - firstMissingIndex];
-        for (int i = 0; i + firstMissingIndex < method.Parameters.Count; i++)
+        List<Instruction> loads = new();
+        List<VariableDefinition> locals = new();
+        for (int i = firstMissingIndex; i < method.Parameters.Count; i++)
         {
-            Instruction? loadInstruction = RewriteHelper.GetLoadValueInstruction(method.Parameters[i + firstMissingIndex].Constant);
-            if (loadInstruction is null)
-                return false; // SMAPI needs to load the value onto the stack before the method call, but the optional parameter type wasn't recognized
-
-            loadInstructions[i] = loadInstruction;
+            if (!RewriteHelper.TryLoadDefault(module, method.Parameters[i], loads, locals))
+                return false;
         }
 
-        // rewrite method reference while keeping any branch targets (e.g. ternary last arg) landing BEFORE the injected default arguments
-        OpCode originalOpCode = instruction.OpCode;
-        MethodReference importedMethod = module.ImportReference(method);
+        foreach (VariableDefinition local in locals)
+            cil.Body.Variables.Add(local);
 
-        instruction.OpCode = loadInstructions[0].OpCode;
-        instruction.Operand = loadInstructions[0].Operand;
-
-        Instruction anchor = instruction;
-        for (int i = 1; i < loadInstructions.Length; i++)
-        {
-            cil.InsertAfter(anchor, loadInstructions[i]);
-            anchor = loadInstructions[i];
-        }
-        cil.InsertAfter(anchor, cil.Create(originalOpCode, importedMethod));
+        instruction.Operand = module.ImportReference(method);
+        RewriteHelper.InsertCallArguments(cil, instruction, loads);
 
         this.Phrases.Add($"{methodRef.DeclaringType.Name}.{methodRef.Name} (added missing optional parameters)");
         return this.MarkRewritten();
@@ -106,23 +103,6 @@ internal class HeuristicMethodRewriter : BaseInstructionHandler
     private bool ShouldValidate([NotNullWhen(true)] TypeReference? type)
     {
         return type != null && this.RewriteReferencesToAssemblies.Contains(type.Scope.Name);
-    }
-
-    /// <summary>Get whether every parameter in the method reference matches the exact order and type of the parameters in the method definition. This ignores extra parameters in the definition.</summary>
-    /// <param name="methodRef">The method reference whose parameters to check.</param>
-    /// <param name="method">The method definition whose parameters to check against.</param>
-    private bool InitialParametersMatch(MethodReference methodRef, MethodDefinition method)
-    {
-        if (methodRef.Parameters.Count > method.Parameters.Count)
-            return false;
-
-        for (int i = 0; i < methodRef.Parameters.Count; i++)
-        {
-            if (!RewriteHelper.IsSameType(methodRef.Parameters[i].ParameterType, method.Parameters[i].ParameterType))
-                return false;
-        }
-
-        return true;
     }
 
     /// <summary>Get whether all parameters starting from the given index are marked optional.</summary>

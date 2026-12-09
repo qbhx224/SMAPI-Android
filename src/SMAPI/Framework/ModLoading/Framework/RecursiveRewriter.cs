@@ -138,12 +138,7 @@ internal class RecursiveRewriter
                         continue;
 
                     int oldCount = cil.Body.Instructions.Count;
-                    changed |= this.RewriteInstruction(instruction, cil, newInstruction =>
-                    {
-                        changed = true;
-                        cil.Replace(instruction, newInstruction);
-                        instruction = newInstruction;
-                    });
+                    changed |= this.RewriteInstruction(instruction, cil);
 
                     if (cil.Body.Instructions.Count > oldCount)
                         addedInstructions = true;
@@ -170,13 +165,12 @@ internal class RecursiveRewriter
     /// <summary>Rewrite a CIL instruction if needed.</summary>
     /// <param name="instruction">The current CIL instruction.</param>
     /// <param name="cil">The CIL instruction processor.</param>
-    /// <param name="replaceWith">Replaces the CIL instruction with a new one.</param>
-    private bool RewriteInstruction(Instruction instruction, ILProcessor cil, Action<Instruction> replaceWith)
+    private bool RewriteInstruction(Instruction instruction, ILProcessor cil)
     {
         bool rewritten = false;
 
         // field reference
-        FieldReference? fieldRef = RewriteHelper.AsFieldReference(instruction);
+        FieldReference? fieldRef = instruction.Operand as FieldReference;
         if (fieldRef != null)
         {
             rewritten |= this.RewriteTypeReference(fieldRef.DeclaringType, newType => fieldRef.DeclaringType = newType);
@@ -184,13 +178,13 @@ internal class RecursiveRewriter
         }
 
         // method reference
-        MethodReference? methodRef = RewriteHelper.AsMethodReference(instruction);
+        MethodReference? methodRef = instruction.Operand as MethodReference;
         if (methodRef != null)
-            this.RewriteMethodReference(methodRef);
+            rewritten |= this.RewriteMethodReference(methodRef);
 
         // type reference
         if (instruction.Operand is TypeReference typeRef)
-            rewritten |= this.RewriteTypeReference(typeRef, newType => replaceWith(cil.Create(instruction.OpCode, newType)));
+            rewritten |= this.RewriteTypeReference(typeRef, newType => instruction.Operand = newType);
 
         // instruction itself
         // (should be done after the above type rewrites to ensure valid types)
@@ -212,7 +206,7 @@ internal class RecursiveRewriter
             // method anyway, so we can use GetElementMethod to get the underlying method here.
             methodRef.GetElementMethod().DeclaringType = newType;
         });
-        rewritten |= this.RewriteTypeReference(methodRef.ReturnType, newType => methodRef.ReturnType = newType);
+        rewritten |= this.RewriteTypeReference(methodRef.ReturnType, newType => methodRef.GetElementMethod().ReturnType = newType);
 
         foreach (ParameterDefinition parameter in methodRef.Parameters)
             rewritten |= this.RewriteTypeReference(parameter.ParameterType, newType => parameter.ParameterType = newType);
@@ -241,6 +235,21 @@ internal class RecursiveRewriter
             rewritten = true;
         });
 
+        if (type is ArrayType or ByReferenceType or PointerType)
+        {
+            var specification = (TypeSpecification)type;
+            rewritten |= this.RewriteTypeReference(specification.ElementType, element =>
+            {
+                replaceWith(specification switch
+                {
+                    ArrayType array when array.IsVector => new ArrayType(element),
+                    ArrayType array => RewriteArrayElement(array, element),
+                    ByReferenceType => new ByReferenceType(element),
+                    _ => new PointerType(element)
+                });
+            });
+        }
+
         // generic arguments
         if (type is GenericInstanceType genericType)
         {
@@ -252,6 +261,14 @@ internal class RecursiveRewriter
         rewritten |= this.RewriteGenericParameters(type.GenericParameters);
 
         return rewritten;
+    }
+
+    private static ArrayType RewriteArrayElement(ArrayType array, TypeReference element)
+    {
+        ArrayType replacement = new(element, array.Rank);
+        for (int i = 0; i < array.Rank; i++)
+            replacement.Dimensions[i] = array.Dimensions[i];
+        return replacement;
     }
 
     /// <summary>Rewrite custom attributes if needed.</summary>

@@ -352,7 +352,12 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
     private void CommitCueOnGameThread(CueSnapshot modificationData, PreparedTrack[] preparedTracks, string signature)
     {
         string key = modificationData.Key;
+        string cueId = modificationData.Id;
+        string cueContext = $"audio cue '{cueId}' (key '{key}')";
         this.appliedCueSignatures.TryRemove(key, out _);
+        string phase = "resolving the cue and audio category";
+        SoundEffect[]? effects = null;
+        bool soundsAttached = false;
         try
         {
             bool isModification = false;
@@ -365,14 +370,14 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
             SoundBank soundBank = soundBankWrapper.UnwrapSoundBank();
             CueDefinition cueDefinition;
 
-            if (soundBank.Exists(modificationData.Id))
+            if (soundBank.Exists(cueId))
             {
-                cueDefinition = soundBank.GetCueDefinition(modificationData.Id);
+                cueDefinition = soundBank.GetCueDefinition(cueId);
                 isModification = true;
             }
             else
             {
-                cueDefinition = new CueDefinition { name = modificationData.Id };
+                cueDefinition = new CueDefinition { name = cueId };
             }
 
             if (modificationData.Category != null)
@@ -380,7 +385,8 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
 
             if (preparedTracks.Length > 0)
             {
-                SoundEffect[] effects = new SoundEffect[preparedTracks.Length];
+                phase = "loading tracks";
+                effects = new SoundEffect[preparedTracks.Length];
                 int validCount = 0;
 
                 for (int i = 0; i < preparedTracks.Length; i++)
@@ -403,8 +409,15 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
                     }
                     catch (Exception e)
                     {
-                        Game1.log.Error("Error loading sound: " + track.FilePath, e);
+                        Game1.log.Error($"Error loading track '{track.FilePath}' for {cueContext}.", e);
                     }
+                }
+
+                if (validCount == 0)
+                {
+                    string outcome = isModification ? "Keeping the existing cue." : "Skipping cue registration.";
+                    this.monitor.Log($"All {preparedTracks.Length} tracks failed to load for {cueContext}. {outcome}", LogLevel.Warn);
+                    return;
                 }
 
                 if (validCount != effects.Length)
@@ -413,23 +426,98 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
                     Array.Resize(ref effects, validCount);
                 }
 
-                cueDefinition.SetSound(effects, categoryIndex, modificationData.Looped, modificationData.UseReverb);
-                if (isModification)
-                    cueDefinition.OnModified?.Invoke();
+                phase = "replacing cue sounds";
+                ReplaceCueSoundsSafely(cueDefinition, effects, categoryIndex, modificationData.Looped, modificationData.UseReverb, out soundsAttached);
             }
 
+            phase = "registering the cue";
             soundBank.AddCue(cueDefinition);
+
+            phase = "recording the applied cue";
             this.cueLoadedDict[key] = cueDefinition;
             if (allTracksLoaded)
                 this.appliedCueSignatures[key] = signature;
+
+            if (isModification && soundsAttached)
+            {
+                try
+                {
+                    cueDefinition.OnModified?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    this.monitor.Log($"Error invoking the OnModified callback for {cueContext}: {ex}", LogLevel.Error);
+                }
+            }
         }
         catch (NoAudioHardwareException)
         {
-            Game1.log.Warn("Can't apply modifications for audio cue '" + key + "' because there's no audio hardware available.");
+            Game1.log.Warn($"No audio hardware available while {phase} for {cueContext}.");
         }
         catch (Exception ex)
         {
-            this.monitor.Log(ex.ToString(), LogLevel.Error);
+            this.monitor.Log($"Error while {phase} for {cueContext}: {ex}", LogLevel.Error);
         }
+        finally
+        {
+            if (!soundsAttached && effects != null)
+            {
+                foreach (SoundEffect? effect in effects)
+                {
+                    try
+                    {
+                        effect?.Dispose();
+                    }
+                    catch
+                    {
+                        // Keep disposing the other unattached effects if one fails.
+                    }
+                }
+            }
+        }
+    }
+
+    private static void ReplaceCueSoundsSafely(CueDefinition cueDefinition, SoundEffect[] effects, int categoryIndex, bool looped, bool useReverb, out bool soundsAttached)
+    {
+        soundsAttached = false;
+        var oldEffects = new List<SoundEffect>();
+        foreach (XactSoundBankSound sound in cueDefinition.sounds)
+        {
+            if (sound.soundClips is null)
+            {
+                if (sound.soundBank?.GetSoundEffect(sound.waveBankIndex, sound.trackIndex) is { } oldEffect)
+                    oldEffects.Add(oldEffect);
+                continue;
+            }
+
+            foreach (XactClip? clip in sound.soundClips)
+            {
+                if (clip?.clipEvents is not { } clipEvents)
+                    continue;
+
+                foreach (ClipEvent? clipEvent in clipEvents)
+                {
+                    if (clipEvent is not PlayWaveEvent playWaveEvent || playWaveEvent.GetVariants() is not { } variants)
+                        continue;
+
+                    foreach (PlayWaveVariant? variant in variants)
+                    {
+                        if (variant?.GetSoundEffect() is { } oldEffect)
+                            oldEffects.Add(oldEffect);
+                    }
+                }
+            }
+        }
+
+        var replacement = new XactSoundBankSound(effects, categoryIndex, looped, useReverb);
+        cueDefinition.sounds.Clear();
+        cueDefinition.sounds.Add(replacement);
+        soundsAttached = true;
+
+        foreach (SoundEffect? effect in effects)
+            effect?.AddDependency();
+
+        foreach (SoundEffect effect in oldEffects)
+            effect.RemoveDependency();
     }
 }

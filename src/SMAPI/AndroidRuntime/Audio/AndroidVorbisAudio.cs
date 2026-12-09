@@ -2,12 +2,15 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
 using Microsoft.Xna.Framework.Audio;
 using NVorbis;
+using StardewModdingAPI.Framework;
+using Monitor = System.Threading.Monitor;
 
 namespace StardewModdingAPI.AndroidRuntime.Audio;
 
@@ -19,14 +22,10 @@ internal readonly record struct VorbisStreamMetadata(int SampleRate, AudioChanne
 /// </summary>
 public class AndroidOggStreamEffect : SoundEffect
 {
-    private const int ChunkSamples = 8192;
-    private const int ChunkBytes = ChunkSamples * sizeof(short);
-    private const int RingBufferCount = 4;
-
+    private static readonly FieldInfo? DurationField = AccessTools.Field(typeof(SoundEffect), "_duration");
     private static readonly ConcurrentDictionary<(string FullPath, long Length, long LastWriteUtcTicks), Lazy<VorbisStreamMetadata>> HeaderCache = new();
 
     private string filePath = string.Empty;
-    private long totalSamplesPerChannel;
     private int sampleRate;
     private AudioChannels channels;
 
@@ -52,7 +51,8 @@ public class AndroidOggStreamEffect : SoundEffect
         var cacheKey = (file.FullName, file.Length, file.LastWriteTimeUtc.Ticks);
         Lazy<VorbisStreamMetadata> lazy = HeaderCache.GetOrAdd(cacheKey, static key => new Lazy<VorbisStreamMetadata>(() =>
         {
-            using VorbisReader reader = new(key.FullPath);
+            using FileStream stream = File.OpenRead(key.FullPath);
+            using VorbisReader reader = new(stream);
             AudioChannels ch = reader.Channels == 2 ? AudioChannels.Stereo : AudioChannels.Mono;
             return new VorbisStreamMetadata(reader.SampleRate, ch, reader.TotalSamples);
         }));
@@ -72,140 +72,251 @@ public class AndroidOggStreamEffect : SoundEffect
     {
         AndroidOggStreamEffect effect = AccessTools.CreateInstance<AndroidOggStreamEffect>();
         effect.filePath = oggFilePath;
-        effect.totalSamplesPerChannel = metadata.TotalSamplesPerChannel;
         effect.sampleRate = metadata.SampleRate;
         effect.channels = metadata.Channels;
+        if (metadata.SampleRate > 0 && metadata.TotalSamplesPerChannel > 0)
+            DurationField?.SetValue(effect, TimeSpan.FromSeconds((double)metadata.TotalSamplesPerChannel / metadata.SampleRate));
+
         return effect;
     }
 
     public override SoundEffectInstance GetPooledInstance(bool forXAct)
+        => new AndroidOggStreamInstance(this.filePath, this.sampleRate, this.channels) { _isXAct = forXAct };
+
+    private sealed class AndroidOggStreamInstance : DynamicSoundEffectInstance
     {
-        DynamicSoundEffectInstance instance = new(this.sampleRate, this.channels)
-        {
-            _isXAct = forXAct
-        };
+        private const int ChunkSamples = 8192;
+        private const int RingBufferCount = 4;
+        private const int TargetPendingBufferCount = 3;
 
-        ConcurrentQueue<byte[]> readyChunks = new();
-        object gate = new();
-        bool decoderFinished = false;
+        private static readonly FieldInfo QueueLockerField = AccessTools.Field(typeof(DynamicSoundEffectInstance), "_queueLocker");
+        private static readonly AccessTools.FieldRef<DynamicSoundEffectInstance, int> BuffersNeeded
+            = AccessTools.FieldRefAccess<DynamicSoundEffectInstance, int>("_buffersNeeded");
 
-        instance.BufferNeeded += (_, _) =>
+        private readonly string path;
+        private readonly int channelCount;
+        private readonly object queueLocker;
+        private DecoderSession? session;
+
+        public AndroidOggStreamInstance(string path, int sampleRate, AudioChannels channels)
+            : base(sampleRate, channels)
         {
+            this.path = path;
+            this.channelCount = (int)channels;
+            this.queueLocker = QueueLockerField.GetValue(this)!;
+            this.BufferNeeded += this.OnBufferNeeded;
+        }
+
+        public override void Play()
+        {
+            if (this.State != SoundState.Stopped)
+            {
+                base.Play();
+                return;
+            }
+
+            // XACT sets LoopCount after GetPooledInstance and before Play.
+            uint loopCount = this.LoopCount;
+            DecoderSession playback = new();
+            if (Interlocked.CompareExchange(ref this.session, playback, null) is not null)
+                return;
+
             try
             {
-                while (!instance.IsDisposed)
+                base.Play();
+                lock (playback)
                 {
-                    int submitted = 0;
-                    while (readyChunks.TryDequeue(out byte[]? pcmChunk))
+                    if (playback.Cancelled)
+                        return;
+
+                    Thread decoder = new(() => this.DecodeLoop(playback, loopCount))
                     {
-                        instance.SubmitBuffer(pcmChunk);
-                        submitted++;
-                    }
-
-                    lock (gate)
-                    {
-                        Monitor.PulseAll(gate);
-                        if (submitted > 0)
-                            return;
-
-                        if (decoderFinished || instance.IsDisposed)
-                            break;
-
-                        Monitor.Wait(gate, 20);
-                    }
+                        Name = "SMAPI.AndroidOggDecoder",
+                        IsBackground = true,
+                        Priority = ThreadPriority.AboveNormal
+                    };
+                    decoder.Start();
+                    playback.Decoder = decoder;
                 }
-
-                if (!instance.IsDisposed)
-                    instance.Stop();
             }
             catch
             {
-                // ignore playback teardown races
+                if (Interlocked.CompareExchange(ref this.session, null, playback) == playback && !this.IsDisposed && this.State != SoundState.Stopped)
+                    base.Stop(immediate: true);
+                throw;
             }
-        };
+        }
 
-        Thread decoder = new(() => DecodeLoop(this.filePath, this.channels, this.totalSamplesPerChannel, instance, readyChunks, gate, ref decoderFinished))
+        public override void Stop(bool immediate)
         {
-            Name = "SMAPI.AndroidOggDecoder",
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal
-        };
-        decoder.Start();
+            if (immediate)
+                this.StopDecoder();
 
-        return instance;
-    }
+            base.Stop(immediate);
+        }
 
-    private static void DecodeLoop(
-        string path,
-        AudioChannels channelLayout,
-        long totalSamplesPerChannel,
-        DynamicSoundEffectInstance instance,
-        ConcurrentQueue<byte[]> readyChunks,
-        object gate,
-        ref bool decoderFinished)
-    {
-        int tailBytes = (int)(totalSamplesPerChannel * (long)channelLayout * sizeof(short) % ChunkBytes);
-        float[] floatScratch = new float[ChunkSamples];
-        byte[][] ring = new byte[RingBufferCount][];
-        for (int i = 0; i < RingBufferCount; i++)
-            ring[i] = new byte[ChunkBytes];
-        byte[] tailBuffer = new byte[tailBytes];
-        int ringCursor = 0;
-        int loopIndex = 0;
-
-        using VorbisReader reader = new(path);
-        long totalSamples = reader.TotalSamples;
-
-        try
+        protected override void Dispose(bool disposing)
         {
-            do
+            this.StopDecoder();
+            base.Dispose(disposing);
+        }
+
+        private void StopDecoder()
+        {
+            DecoderSession? playback = Volatile.Read(ref this.session);
+            if (playback is null)
+                return;
+
+            lock (playback)
             {
-                reader.SeekTo(0);
-                while (!instance.IsDisposed)
+                playback.Cancelled = true;
+                Monitor.Pulse(playback);
+            }
+
+            playback.Decoder?.Join();
+            Interlocked.CompareExchange(ref this.session, null, playback);
+        }
+
+        private void OnBufferNeeded(object? sender, EventArgs args)
+        {
+            DecoderSession? playback = Volatile.Read(ref this.session);
+            if (playback is null)
+                return;
+
+            // MonoGame holds its queue lock for the callback, serializing consumers and native teardown.
+            while (true)
+            {
+                (byte[] Buffer, int ByteCount) chunk;
+                lock (playback)
                 {
-                    bool produced = false;
-                    bool reachedEnd = false;
+                    if (playback.Cancelled)
+                        return;
 
-                    while (readyChunks.Count < RingBufferCount - 1 && reader.SamplePosition < totalSamples)
+                    if (!playback.ReadyChunks.TryPeek(out chunk))
                     {
-                        int requested = Math.Min(ChunkSamples, (int)((totalSamples - reader.SamplePosition) * (long)channelLayout));
-                        byte[] destination = requested == ChunkSamples ? ring[ringCursor++ & (RingBufferCount - 1)] : tailBuffer;
-
-                        int read = reader.ReadSamples(floatScratch, 0, requested);
-                        ConvertFloatToPcm16(floatScratch.AsSpan(0, read), destination.AsSpan(0, read * sizeof(short)));
-
-                        readyChunks.Enqueue(destination);
-                        produced = true;
-
-                        if (reader.SamplePosition >= totalSamples)
-                        {
-                            reachedEnd = true;
-                            break;
-                        }
-                    }
-
-                    lock (gate)
-                    {
-                        if (produced || reachedEnd)
-                            Monitor.PulseAll(gate);
-
-                        if (reachedEnd)
-                            break;
-
-                        if (!instance.IsDisposed && readyChunks.Count >= RingBufferCount - 1)
-                            Monitor.Wait(gate, 500);
+                        if (playback.DecoderFinished)
+                            this.FinishedQueueing();
+                        return;
                     }
                 }
+
+                if (this.PendingBufferCount >= TargetPendingBufferCount)
+                    return;
+
+                this.SubmitBuffer(chunk.Buffer, 0, chunk.ByteCount);
+
+                // Keep the slot occupied until OpenAL has copied the PCM.
+                lock (playback)
+                {
+                    playback.ReadyChunks.Dequeue();
+                    Monitor.Pulse(playback);
+                }
             }
-            while (!instance.IsDisposed && (instance.LoopCount >= 255 || loopIndex++ < instance.LoopCount));
         }
-        finally
+
+        private void DecodeLoop(DecoderSession playback, uint remainingLoops)
         {
-            lock (gate)
+            try
             {
-                decoderFinished = true;
-                Monitor.PulseAll(gate);
+                if (playback.Cancelled)
+                    return;
+
+                using FileStream stream = File.OpenRead(this.path);
+                using VorbisReader reader = new(stream);
+                float[] samples = new float[ChunkSamples];
+                byte[][] ring = new byte[RingBufferCount][];
+                for (int i = 0; i < ring.Length; i++)
+                    ring[i] = new byte[ChunkSamples * sizeof(short)];
+
+                int writeIndex = 0;
+                bool decodedSamples = false;
+                while (true)
+                {
+                    lock (playback)
+                    {
+                        while (!playback.Cancelled && playback.ReadyChunks.Count == ring.Length)
+                            Monitor.Wait(playback);
+
+                        if (playback.Cancelled)
+                            return;
+                    }
+
+                    int read = reader.ReadSamples(samples, 0, samples.Length);
+                    read -= read % this.channelCount;
+                    if (read == 0)
+                    {
+                        if (!decodedSamples || remainingLoops == 0)
+                            break;
+
+                        if (remainingLoops < 255)
+                            remainingLoops--;
+
+                        reader.SeekTo(0L);
+                        decodedSamples = false;
+                        continue;
+                    }
+
+                    decodedSamples = true;
+                    byte[] buffer = ring[writeIndex];
+                    writeIndex = (writeIndex + 1) % ring.Length;
+                    int byteCount = read * sizeof(short);
+                    ConvertFloatToPcm16(samples.AsSpan(0, read), buffer.AsSpan(0, byteCount));
+
+                    bool wasEmpty;
+                    lock (playback)
+                    {
+                        if (playback.Cancelled)
+                            return;
+
+                        wasEmpty = playback.ReadyChunks.Count == 0;
+                        playback.ReadyChunks.Enqueue((buffer, byteCount));
+                    }
+
+                    if (wasEmpty)
+                        this.RequestBufferCheck(playback);
+                }
             }
+            catch (Exception ex)
+            {
+                SCore.Instance?.SMAPIMonitor?.Log($"Error decoding streaming OGG '{this.path}': {ex}", LogLevel.Warn);
+            }
+            finally
+            {
+                lock (playback)
+                    playback.DecoderFinished = true;
+
+                this.RequestBufferCheck(playback);
+            }
+        }
+
+        private void RequestBufferCheck(DecoderSession playback)
+        {
+            // After an underrun, MonoGame only checks again if a native buffer was processed.
+            // Rearm the callback under the queue lock. Stop can join us from inside that lock.
+            while (!playback.Cancelled)
+            {
+                if (!Monitor.TryEnter(this.queueLocker, 1))
+                    continue;
+
+                try
+                {
+                    if (!playback.Cancelled && BuffersNeeded(this) == 0)
+                        BuffersNeeded(this) = 1;
+                }
+                finally
+                {
+                    Monitor.Exit(this.queueLocker);
+                }
+                return;
+            }
+        }
+
+        private sealed class DecoderSession
+        {
+            public readonly Queue<(byte[] Buffer, int ByteCount)> ReadyChunks = new(RingBufferCount);
+            public volatile bool Cancelled;
+            public bool DecoderFinished;
+            public Thread? Decoder;
         }
     }
 

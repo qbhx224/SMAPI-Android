@@ -159,6 +159,11 @@ internal class SCore : IDisposable
     /// <summary>The maximum number of consecutive attempts SMAPI should make to recover from an update error.</summary>
     private readonly Countdown UpdateCrashTimer = new(60); // 60 ticks = roughly one second
 
+#if SMAPI_FOR_ANDROID
+    /// <summary>The timestamp when Android startup first waited for a title menu after loading content.</summary>
+    private long? AndroidContentLoadedWithoutMenuSince;
+#endif
+
     /// <summary>A list of queued commands to parse and execute.</summary>
     private readonly CommandQueue RawCommandQueue = new();
 
@@ -688,7 +693,7 @@ internal class SCore : IDisposable
         }
         catch (Exception ex)
         {
-            this.Monitor.Log($"Android mod loader update failed: {ex.GetLogSummary()}", LogLevel.Trace);
+            this.Monitor.Log($"Android mod loader update failed: {ex.GetLogSummary()}", LogLevel.Error);
         }
     }
 
@@ -699,16 +704,23 @@ internal class SCore : IDisposable
             if (!StardewModdingAPI.AndroidRuntime.Loading.AndroidContentBootGate.IsLoaded)
                 StardewModdingAPI.AndroidRuntime.Loading.AndroidContentBootGate.StepIncrementalLoad();
 
-            //wait until game has show splash screen icon
-            if (Game1.activeClickableMenu != null)
+            if (!StardewModdingAPI.AndroidRuntime.Loading.AndroidContentBootGate.IsLoaded)
+                return;
+
+            if (Game1.activeClickableMenu is not null)
             {
                 StardewModdingAPI.AndroidRuntime.Loading.AndroidModBootCoordinator.EndStartupOverlay();
                 SGameRunner.Instance.OnGameUpdating = this.OnGameUpdating;
+                return;
             }
+
+            this.AndroidContentLoadedWithoutMenuSince ??= Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(this.AndroidContentLoadedWithoutMenuSince.Value) >= TimeSpan.FromSeconds(5))
+                this.ExitGameImmediately($"Android startup loaded content but no title menu appeared within five seconds (game mode {Game1.gameMode}).");
         }
         catch (Exception ex)
         {
-            this.Monitor.Log($"Android content loader update failed: {ex.GetLogSummary()}", LogLevel.Trace);
+            this.Monitor.Log($"Android content loader update failed: {ex.GetLogSummary()}", LogLevel.Error);
         }
     }
 

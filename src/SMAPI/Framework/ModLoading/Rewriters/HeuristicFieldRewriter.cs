@@ -32,7 +32,8 @@ internal class HeuristicFieldRewriter : BaseInstructionHandler
     {
         // get field ref
         FieldReference? fieldRef = RewriteHelper.AsFieldReference(instruction);
-        if (fieldRef == null || !this.ShouldValidate(fieldRef.DeclaringType))
+        if (fieldRef is null || !this.ShouldValidate(fieldRef.DeclaringType)
+            || fieldRef.DeclaringType is GenericInstanceType || instruction.Previous?.OpCode.OpCodeType == OpCodeType.Prefix)
             return false;
 
         // skip if not broken
@@ -45,7 +46,7 @@ internal class HeuristicFieldRewriter : BaseInstructionHandler
         bool isRead = instruction.OpCode == OpCodes.Ldsfld || instruction.OpCode == OpCodes.Ldfld;
         return
             this.TryRewriteToProperty(module, instruction, fieldRef, declaringType, isRead)
-            || this.TryRewriteToConstField(instruction, fieldDefinition)
+            || this.TryRewriteToConstField(instruction, fieldRef, fieldDefinition)
             || this.TryRewriteToInheritedField(module, instruction, fieldRef, fieldDefinition);
     }
 
@@ -68,28 +69,28 @@ internal class HeuristicFieldRewriter : BaseInstructionHandler
     /// <param name="isRead">Whether the field is being read; else it's being written to.</param>
     private bool TryRewriteToProperty(ModuleDefinition module, Instruction instruction, FieldReference fieldRef, TypeDefinition? declaringType, bool isRead)
     {
-        // get equivalent property
-        MethodDefinition? accessor = null;
-        if (declaringType is not null)
-        {
-            PropertyDefinition? targetProperty = null;
-            foreach (PropertyDefinition property in declaringType.Properties)
-            {
-                if (property.Name == fieldRef.Name)
-                {
-                    targetProperty = property;
-                    break;
-                }
-            }
-
-            accessor = isRead ? targetProperty?.GetMethod : targetProperty?.SetMethod;
-        }
-        if (accessor is null)
+        MethodReference? accessor = null;
+        if (declaringType is null)
             return false;
 
-        // rewrite field to property
-        instruction.OpCode = OpCodes.Call;
-        instruction.Operand = module.ImportReference(accessor);
+        foreach (PropertyDefinition property in declaringType.Properties)
+        {
+            if (property.Name != fieldRef.Name || property.HasParameters || !RewriteHelper.IsSameType(property.PropertyType, fieldRef.FieldType))
+                continue;
+
+            MethodDefinition? candidate = isRead ? property.GetMethod : property.SetMethod;
+            bool isStatic = instruction.OpCode.Code is Code.Ldsfld or Code.Stsfld;
+            if (candidate is not { IsPublic: true } || candidate.IsStatic != isStatic)
+                continue;
+
+            if (accessor is not null)
+                return false;
+
+            accessor = module.ImportReference(candidate);
+        }
+
+        if (accessor is null || !RewriteHelper.TryRewriteFieldAccess(instruction, fieldRef, accessor))
+            return false;
 
         this.Phrases.Add($"{fieldRef.DeclaringType.Name}.{fieldRef.Name} (field => property)");
         return this.MarkRewritten();
@@ -98,10 +99,12 @@ internal class HeuristicFieldRewriter : BaseInstructionHandler
     /// <summary>Try rewriting the field into a matching const field.</summary>
     /// <param name="instruction">The CIL instruction to rewrite.</param>
     /// <param name="field">The field definition.</param>
-    private bool TryRewriteToConstField(Instruction instruction, FieldDefinition? field)
+    /// <param name="reference">The field reference used by the caller.</param>
+    private bool TryRewriteToConstField(Instruction instruction, FieldReference reference, FieldDefinition? field)
     {
         // must have been a static field read, and the new field must be const
-        if (instruction.OpCode != OpCodes.Ldsfld || field?.HasConstant != true)
+        if (instruction.OpCode != OpCodes.Ldsfld || field is not { HasConstant: true, IsLiteral: true, IsStatic: true, IsPublic: true }
+            || !RewriteHelper.IsSameType(reference.FieldType, field.FieldType) || (field.Constant is null && field.FieldType.IsValueType))
             return false;
 
         // get opcode for value type
@@ -132,13 +135,13 @@ internal class HeuristicFieldRewriter : BaseInstructionHandler
         if (RewriteHelper.HasSameNamespaceAndName(fieldRef.DeclaringType, fieldDefinition.DeclaringType))
             return false;
 
-        // skip if static (it's less intuitive that rewriting should happen)
-        if (instruction.OpCode != OpCodes.Ldfld)
+        if (instruction.OpCode.Code is not (Code.Ldfld or Code.Stfld)
+            || fieldDefinition.IsStatic || !fieldDefinition.IsPublic
+            || (instruction.OpCode == OpCodes.Stfld && fieldDefinition.IsInitOnly)
+            || !RewriteHelper.IsSameType(fieldRef.FieldType, fieldDefinition.FieldType))
             return false;
 
-        // rewrite reference
         instruction.Operand = module.ImportReference(fieldDefinition);
-        fieldRef.FieldType = fieldDefinition.FieldType;
 
         this.Phrases.Add($"{fieldRef.DeclaringType.Name}.{fieldRef.Name} -> {fieldDefinition.DeclaringType.Name}.{fieldRef.Name} (field now inherited)");
         return this.MarkRewritten();

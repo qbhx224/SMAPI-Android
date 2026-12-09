@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -18,7 +19,7 @@ namespace StardewModdingAPI.AndroidRuntime.Compat.Shims;
 public class GameMenuCompat : GameMenu, IRewriteFacade
 {
     public GameMenuCompat(int startingTab, int extra = -1, bool playOpeningSound = true)
-        : base()
+        : base(startingTab, extra)
     {
     }
 }
@@ -40,22 +41,44 @@ public class LoadGameMenuCompat : LoadGameMenu, IRewriteFacade
 }
 
 /// <summary>Bridges desktop <see cref="MenuWithInventory"/> held-item lifecycle and constructor signature to Android.</summary>
+[HarmonyPatch]
 public class MenuWithInventoryCompat : MenuWithInventory, IRewriteFacade
 {
-    private Item? heldItemBacking;
+    private static readonly ConditionalWeakTable<MenuWithInventory, ExitState> ExitStates = new();
 
-    public ItemExitBehavior HeldItemExitBehavior;
-
-    public bool AllowExitWithHeldItem { get; set; }
-
-    public new Item? heldItem
+    private sealed class ExitState
     {
-        get => this.heldItemBacking;
-        set
-        {
-            value?.onDetachedFromParent();
-            this.heldItemBacking = value;
-        }
+        public ItemExitBehavior Behavior = ItemExitBehavior.ReturnToPlayer;
+        public bool AllowExitWithHeldItem;
+    }
+
+    public static Item? GetHeldItem(MenuWithInventory menu) => menu.heldItem;
+
+    public static void SetHeldItem(MenuWithInventory menu, Item? value)
+    {
+        if (menu is null)
+            throw new NullReferenceException();
+        value?.onDetachedFromParent();
+        menu.heldItem = value;
+    }
+
+    public static ItemExitBehavior GetHeldItemExitBehavior(MenuWithInventory menu)
+        => ExitStates.TryGetValue(menu, out ExitState? state) ? state.Behavior : ItemExitBehavior.ReturnToPlayer;
+
+    public static void SetHeldItemExitBehavior(MenuWithInventory menu, ItemExitBehavior value)
+        => ExitStates.GetValue(menu, static _ => new ExitState()).Behavior = value;
+
+    public static bool GetAllowExitWithHeldItem(MenuWithInventory menu)
+        => ExitStates.TryGetValue(menu, out ExitState? state) && state.AllowExitWithHeldItem;
+
+    public static void SetAllowExitWithHeldItem(MenuWithInventory menu, bool value)
+        => ExitStates.GetValue(menu, static _ => new ExitState()).AllowExitWithHeldItem = value;
+
+    public static void SetExitState(MenuWithInventory menu, ItemExitBehavior behavior, bool allowExit)
+    {
+        ExitState state = ExitStates.GetValue(menu, static _ => new ExitState());
+        state.Behavior = behavior;
+        state.AllowExitWithHeldItem = allowExit;
     }
 
     public MenuWithInventoryCompat(
@@ -69,55 +92,59 @@ public class MenuWithInventoryCompat : MenuWithInventory, IRewriteFacade
         bool allowExitWithHeldItem = false)
         : base(highlighterMethod, okButton, trashCan)
     {
-        this.HeldItemExitBehavior = heldItemExitBehavior;
-        this.AllowExitWithHeldItem = allowExitWithHeldItem;
+        SetExitState(this, heldItemExitBehavior, allowExitWithHeldItem);
     }
 
-    protected override void cleanupBeforeExit()
+    [HarmonyPostfix]
+    [HarmonyPatch(typeof(MenuWithInventory), nameof(readyToClose))]
+    private static void AllowCloseWithHeldItem(MenuWithInventory __instance, ref bool __result)
     {
-        this.RescueHeldItemOnExit();
-        base.cleanupBeforeExit();
+        __result |= GetAllowExitWithHeldItem(__instance);
     }
 
-    public override void emergencyShutDown()
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(IClickableMenu), nameof(cleanupBeforeExit))]
+    private static void BeforeCleanup(IClickableMenu __instance)
     {
-        this.RescueHeldItemOnExit();
-        base.emergencyShutDown();
+        if (__instance is MenuWithInventory menu && ExitStates.TryGetValue(menu, out ExitState? state))
+            RescueHeldItemOnExit(menu, state.Behavior);
     }
 
-    public override bool readyToClose()
-        => this.AllowExitWithHeldItem || this.heldItem is null;
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(IClickableMenu), nameof(emergencyShutDown))]
+    private static void BeforeEmergencyShutdown(IClickableMenu __instance)
+        => BeforeCleanup(__instance);
 
-    protected void RescueHeldItemOnExit()
+    private static void RescueHeldItemOnExit(MenuWithInventory menu, ItemExitBehavior behavior)
     {
-        if (this.heldItem is null)
+        if (menu.heldItem is not { } item)
             return;
 
-        switch (this.HeldItemExitBehavior)
+        switch (behavior)
         {
             case ItemExitBehavior.ReturnToPlayer:
-                this.heldItem = Game1.player.addItemToInventory(this.heldItem);
+                SetHeldItem(menu, Game1.player.addItemToInventory(item));
                 break;
             case ItemExitBehavior.ReturnToMenu:
-                this.heldItem = this.inventory.tryToAddItem(this.heldItem);
+                SetHeldItem(menu, menu.inventory.tryToAddItem(item));
                 break;
             case ItemExitBehavior.Discard:
-                this.heldItem = null;
+                SetHeldItem(menu, null);
                 break;
         }
 
-        this.DropHeldItem();
+        DropHeldItem(menu);
     }
 
-    public virtual void DropHeldItem()
+    public static void DropHeldItem(MenuWithInventory menu)
     {
-        if (this.heldItem is null)
+        if (menu.heldItem is not { } item)
             return;
 
         Game1.playSound("throwDownITem");
-        Game1.createItemDebris(this.heldItem, Game1.player.getStandingPosition(), Game1.player.FacingDirection);
-        this.inventory.onAddItem?.Invoke(this.heldItem, Game1.player);
-        this.heldItem = null;
+        Game1.createItemDebris(item, Game1.player.getStandingPosition(), Game1.player.FacingDirection);
+        menu.inventory.onAddItem?.Invoke(item, Game1.player);
+        SetHeldItem(menu, null);
     }
 }
 
@@ -168,7 +195,7 @@ internal class ClickableMenuCompat : IClickableMenu, IRewriteFacade
     }
 }
 
-/// <summary>Bridges desktop 18-parameter <see cref="ItemGrabMenu"/> constructor to Android's 16-parameter signature.</summary>
+/// <summary>Bridges desktop 18-parameter <see cref="ItemGrabMenu"/> constructor to Android's mobile overload.</summary>
 public class ItemGrabMenuCompat : ItemGrabMenu, IRewriteFacade
 {
     public ItemGrabMenuCompat(
@@ -206,8 +233,10 @@ public class ItemGrabMenuCompat : ItemGrabMenu, IRewriteFacade
             source,
             sourceItem,
             whichSpecialButton,
-            allowExitWithHeldItem)
+            context: context,
+            allowExitWithHeldItem: allowExitWithHeldItem)
     {
+        MenuWithInventoryCompat.SetExitState(this, heldItemExitBehavior, allowExitWithHeldItem);
     }
 }
 

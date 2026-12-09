@@ -6,6 +6,7 @@ using System.Reflection;
 using HarmonyLib;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Code = Mono.Cecil.Cil.Code;
 using StardewModdingAPI.Framework.ModLoading.Framework;
 using StardewValley;
 using StardewValley.Menus;
@@ -163,60 +164,41 @@ internal sealed class CarpenterMenuRewriter : BaseInstructionHandler
     /// <inheritdoc />
     public override bool Handle(ModuleDefinition module, ILProcessor cil, Instruction instruction)
     {
-        if (instruction.Operand is FieldReference field && field.DeclaringType.FullName == CarpenterMenuFullName)
+        if (RewriteHelper.AsFieldReference(instruction) is { } field && field.DeclaringType.FullName == CarpenterMenuFullName)
         {
-            if (field.Name == "Action")
+            bool read = instruction.OpCode == OpCodes.Ldfld;
+            MethodInfo? accessor = field.Name switch
             {
-                if (instruction.OpCode == OpCodes.Ldfld)
-                {
-                    instruction.OpCode = OpCodes.Call;
-                    instruction.Operand = module.ImportReference(GetActionMethod);
-                    this.Phrases.Add("CarpenterMenu.Action (get)");
-                    return this.MarkRewritten();
-                }
+                "Action" => read ? GetActionMethod : SetActionMethod,
+                "Blueprint" => read ? GetBlueprintMethod : SetBlueprintMethod,
+                _ => null
+            };
 
-                if (instruction.OpCode == OpCodes.Stfld)
-                {
-                    instruction.OpCode = OpCodes.Call;
-                    instruction.Operand = module.ImportReference(SetActionMethod);
-                    this.Phrases.Add("CarpenterMenu.Action (set)");
-                    return this.MarkRewritten();
-                }
-            }
-            else if (field.Name == "Blueprint")
+            if (accessor is not null && RewriteHelper.TryRewriteFieldAccess(instruction, field, module.ImportReference(accessor)))
             {
-                if (instruction.OpCode == OpCodes.Ldfld)
-                {
-                    instruction.OpCode = OpCodes.Call;
-                    instruction.Operand = module.ImportReference(GetBlueprintMethod);
-                    this.Phrases.Add("CarpenterMenu.Blueprint (get)");
-                    return this.MarkRewritten();
-                }
-
-                if (instruction.OpCode == OpCodes.Stfld)
-                {
-                    instruction.OpCode = OpCodes.Call;
-                    instruction.Operand = module.ImportReference(SetBlueprintMethod);
-                    this.Phrases.Add("CarpenterMenu.Blueprint (set)");
-                    return this.MarkRewritten();
-                }
-            }
-        }
-        else if (instruction.Operand is MethodReference method && (instruction.OpCode == OpCodes.Call || instruction.OpCode == OpCodes.Callvirt))
-        {
-            if (method.DeclaringType.FullName == BlueprintEntryFullName && method.Name == "get_DisplayNameForGeneralType" && method.Parameters.Count == 0)
-            {
-                instruction.OpCode = OpCodes.Call;
-                instruction.Operand = module.ImportReference(GetDisplayNameForGeneralTypeMethod);
-                this.Phrases.Add("CarpenterMenu.BlueprintEntry.DisplayNameForGeneralType");
+                this.Phrases.Add($"CarpenterMenu.{field.Name} ({(read ? "get" : "set")})");
                 return this.MarkRewritten();
             }
-
-            if (method.DeclaringType.FullName == CarpenterMenuFullName && method.Name == "get_Blueprint" && method.Parameters.Count == 0)
+        }
+        else if (instruction.OpCode.Code is Code.Call or Code.Callvirt && instruction.Operand is MethodReference { HasThis: true } method
+            && !RewriteHelper.HasCallPrefix(instruction, Code.Constrained))
+        {
+            MethodInfo? adapter = (method.DeclaringType.FullName, method.Name) switch
             {
+                (BlueprintEntryFullName, "get_DisplayNameForGeneralType") => GetDisplayNameForGeneralTypeMethod,
+                (CarpenterMenuFullName, "get_Blueprint") => GetBlueprintMethod,
+                _ => null
+            };
+
+            if (adapter is not null)
+            {
+                MethodReference target = module.ImportReference(adapter);
+                if (!RewriteHelper.HasStaticAdapterSignature(method, target))
+                    return false;
+
                 instruction.OpCode = OpCodes.Call;
-                instruction.Operand = module.ImportReference(GetBlueprintMethod);
-                this.Phrases.Add("CarpenterMenu.Blueprint (property)");
+                instruction.Operand = target;
+                this.Phrases.Add($"{method.DeclaringType.Name}.{method.Name} (property)");
                 return this.MarkRewritten();
             }
         }

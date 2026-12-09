@@ -238,19 +238,19 @@ internal static class AndroidCompatRewriterPipeline
                         };
                         if (bridge is null || instruction.Operand is not FieldReference reference
                             || instruction.Previous?.OpCode.OpCodeType == OpCodeType.Prefix
-                            || !CanBridgeField(reference, type, instruction.OpCode.Code is Code.Ldsfld or Code.Stsfld))
+                            || GetBridgeField(reference, type, instruction.OpCode.Code) is not { } field)
                             continue;
 
                         il ??= method.Body.GetILProcessor();
                         getType ??= module.ImportReference(GetTypeFromHandle);
                         GenericInstanceMethod bridgeCall = new(module.ImportReference(bridge));
-                        bridgeCall.GenericArguments.Add(reference.FieldType);
+                        bridgeCall.GenericArguments.Add(module.ImportReference(field.FieldType));
 
                         // Keep branches and exception boundaries pointing at the start of the access.
                         instruction.OpCode = OpCodes.Ldtoken;
-                        instruction.Operand = reference.DeclaringType;
+                        instruction.Operand = module.ImportReference(field.DeclaringType);
                         instructions.Insert(++index, il.Create(OpCodes.Call, getType));
-                        instructions.Insert(++index, il.Create(OpCodes.Ldstr, reference.Name));
+                        instructions.Insert(++index, il.Create(OpCodes.Ldstr, field.Name));
                         instructions.Insert(++index, il.Create(OpCodes.Call, bridgeCall));
                     }
 
@@ -259,9 +259,7 @@ internal static class AndroidCompatRewriterPipeline
 
                     foreach (Instruction instruction in instructions)
                     {
-                        OpCode? longJump = instruction.OpCode == OpCodes.Leave_S
-                            ? OpCodes.Leave
-                            : RewriteHelper.GetEquivalentLongJumpCode(instruction.OpCode);
+                        OpCode? longJump = RewriteHelper.GetEquivalentLongJumpCode(instruction.OpCode);
                         if (longJump.HasValue)
                             instruction.OpCode = longJump.Value;
                     }
@@ -274,32 +272,39 @@ internal static class AndroidCompatRewriterPipeline
 
         private static bool IsGameAssembly(string name) => name is TargetAssemblyName or "Stardew Valley";
 
-        private static bool CanBridgeField(FieldReference reference, TypeDefinition caller, bool staticAccess)
+        private static FieldDefinition? GetBridgeField(FieldReference reference, TypeDefinition caller, Code opcode)
         {
             TypeReference owner = reference.DeclaringType;
             if (!IsGameAssembly(owner.Scope.Name) || owner is GenericInstanceType || owner.HasGenericParameters)
-                return false;
+                return null;
 
             try
             {
                 FieldDefinition? field = reference.Resolve();
-                if (field is null || field.IsPublic || field.IsStatic != staticAccess || !IsGameAssembly(field.Module.Assembly.Name.Name))
-                    return false;
+                bool staticAccess = opcode is Code.Ldsfld or Code.Stsfld;
+                if (field is null || field.IsPublic || field.IsLiteral || field.IsStatic != staticAccess
+                    || (opcode == Code.Stsfld && field.IsInitOnly)
+                    || field.DeclaringType.HasGenericParameters || !IsGameAssembly(field.Module.Assembly.Name.Name)
+                    || !RewriteHelper.IsSameType(reference.FieldType, field.FieldType))
+                    return null;
 
                 // An instance field on a struct consumes a managed pointer. The bridge needs an object reference.
                 if (!field.IsStatic && field.DeclaringType.IsValueType)
-                    return false;
+                    return null;
 
-                return (!(field.IsFamily || field.IsFamilyOrAssembly) || !IsDerivedFrom(caller, field.DeclaringType))
-                    && CanUseTypeArgument(reference.FieldType);
+                if (((field.IsFamily || field.IsFamilyOrAssembly) && IsDerivedFrom(caller, field.DeclaringType))
+                    || !CanUseTypeArgument(field.FieldType))
+                    return null;
+
+                return field;
             }
             catch (AssemblyResolutionException)
             {
-                return false;
+                return null;
             }
             catch (ResolutionException)
             {
-                return false;
+                return null;
             }
         }
 
@@ -527,6 +532,7 @@ internal static class AndroidCompatRewriterPipeline
     private sealed class AndroidReflectionCompatRule : IAndroidAssemblyRewriterRule
     {
         private static readonly MethodInfo GetMethodByNameInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetMethodByName))!;
+        private static readonly MethodInfo GetMethodByNameAndTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetMethodByNameAndTypes))!;
         private static readonly MethodInfo GetConstructorByTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetConstructorByTypes))!;
         private static readonly MethodInfo AccessToolsMethodInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.Method))!;
         private static readonly MethodInfo AccessToolsDeclaredMethodInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.DeclaredMethod))!;
@@ -538,6 +544,7 @@ internal static class AndroidCompatRewriterPipeline
             bool changed = false;
             ModuleDefinition module = assembly.MainModule;
             MethodReference? importedGetMethod = null;
+            MethodReference? importedGetMethodByTypes = null;
             MethodReference? importedGetCtor = null;
             MethodReference? importedMethod = null;
             MethodReference? importedDeclaredMethod = null;
@@ -563,6 +570,20 @@ internal static class AndroidCompatRewriterPipeline
                             importedGetMethod ??= module.ImportReference(GetMethodByNameInfo);
                             ins.OpCode = OpCodes.Call;
                             ins.Operand = importedGetMethod;
+                            changed = true;
+                            continue;
+                        }
+
+                        // Type.GetMethod(string, Type[])
+                        if (mr.Name == "GetMethod"
+                            && mr.DeclaringType.FullName == "System.Type"
+                            && mr.Parameters.Count == 2
+                            && mr.Parameters[0].ParameterType.FullName == "System.String"
+                            && mr.Parameters[1].ParameterType.FullName == "System.Type[]")
+                        {
+                            importedGetMethodByTypes ??= module.ImportReference(GetMethodByNameAndTypesInfo);
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = importedGetMethodByTypes;
                             changed = true;
                             continue;
                         }

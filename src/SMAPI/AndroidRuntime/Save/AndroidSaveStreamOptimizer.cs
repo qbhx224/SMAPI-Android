@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using HarmonyLib;
 using StardewModdingAPI.Framework;
@@ -17,7 +18,7 @@ namespace StardewModdingAPI.AndroidRuntime.Save;
 /// <list type="bullet">
 ///   <item>Pre-sizes World/Farmer <see cref="MemoryStream"/> instances to the 64 KB-aligned last save size, eliminating repeated LOH doublings.</item>
 ///   <item>Replaces <see cref="MemoryStream.ToArray"/> with direct <see cref="MemoryStream.TryGetBuffer"/> exposure, cutting peak save RAM roughly in half.</item>
-///   <item>Tracks live payload lengths in a tiny locked slot table (zero <c>ConditionalWeakTable</c> ephemeron overhead) and clears slots when the save enumerator disposes.</item>
+///   <item>Tracks the logical length of each owned backing buffer for as long as the save enumerator can reference it.</item>
 /// </list>
 /// </summary>
 internal static class AndroidSaveStreamOptimizer
@@ -30,20 +31,15 @@ internal static class AndroidSaveStreamOptimizer
     private static int ObservedFarmerCapacity;
     private static bool Initialized;
 
-    private readonly struct PayloadEntry
+    private sealed class SaveMemoryStream(int capacity) : MemoryStream(capacity)
     {
-        public readonly byte[] Buffer;
-        public readonly int ActualLength;
-
-        public PayloadEntry(byte[] buffer, int actualLength)
-        {
-            this.Buffer = buffer;
-            this.ActualLength = actualLength;
-        }
     }
 
-    private static readonly object PayloadLock = new();
-    private static readonly List<PayloadEntry> ActivePayloads = new(4);
+    private sealed record PayloadLength(int Value);
+
+    // Each optimizer-created stream owns its backing array. A yielded iterator keeps
+    // the length alive by referencing that array, even after another iterator disposes.
+    private static readonly ConditionalWeakTable<byte[], PayloadLength> PayloadLengths = new();
 
     internal static void Init(Harmony harmony)
     {
@@ -79,16 +75,6 @@ internal static class AndroidSaveStreamOptimizer
                 original: moveNext,
                 transpiler: new HarmonyMethod(typeof(AndroidSaveStreamOptimizer), nameof(Transpile_MoveNext))
             );
-
-            MethodInfo? dispose = stateMachineType.GetMethod("System.IDisposable.Dispose", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?? stateMachineType.GetMethod("Dispose", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (dispose is not null)
-            {
-                harmony.Patch(
-                    original: dispose,
-                    postfix: new HarmonyMethod(typeof(AndroidSaveStreamOptimizer), nameof(Postfix_Dispose))
-                );
-            }
 
             monitor?.Log("AndroidSaveStreamOptimizer initialized (adaptive capacity + zero-copy save snapshot).", LogLevel.Trace);
         }
@@ -169,12 +155,12 @@ internal static class AndroidSaveStreamOptimizer
 
     private static MemoryStream CreateWorldStream(int initial)
     {
-        return new MemoryStream(Math.Max(initial, Volatile.Read(ref ObservedWorldCapacity)));
+        return new SaveMemoryStream(Math.Max(initial, Volatile.Read(ref ObservedWorldCapacity)));
     }
 
     private static MemoryStream CreateFarmerStream(int initial)
     {
-        return new MemoryStream(Math.Max(initial, Volatile.Read(ref ObservedFarmerCapacity)));
+        return new SaveMemoryStream(Math.Max(initial, Volatile.Read(ref ObservedFarmerCapacity)));
     }
 
     private static byte[] CaptureWorld(MemoryStream stream)
@@ -189,12 +175,12 @@ internal static class AndroidSaveStreamOptimizer
 
     private static byte[] CapturePayload(MemoryStream stream, ref int observedCapacity, int capacityLimit, string kind)
     {
-        if (stream.GetType() == typeof(MemoryStream)
+        if (stream is SaveMemoryStream
             && stream.TryGetBuffer(out ArraySegment<byte> segment)
             && segment.Array is not null
-            && segment.Offset == 0)
+            && segment.Offset == 0
+            && PayloadLengths.GetValue(segment.Array, _ => new PayloadLength(segment.Count)).Value == segment.Count)
         {
-            RegisterPayload(segment.Array, segment.Count);
             UpdateObservedCapacity(ref observedCapacity, segment.Count, capacityLimit);
 
             SCore.Instance?.SMAPIMonitor?.Log(
@@ -213,8 +199,9 @@ internal static class AndroidSaveStreamOptimizer
     {
         ArgumentNullException.ThrowIfNull(destination);
 
-        if (data is not null && TryGetPayloadLength(data, out int actualLength))
+        if (data is not null && PayloadLengths.TryGetValue(data, out PayloadLength? length))
         {
+            int actualLength = length.Value;
             if (offset == 0 && count == data.Length)
                 count = actualLength;
 
@@ -223,50 +210,6 @@ internal static class AndroidSaveStreamOptimizer
         }
 
         destination.Write(data!, offset, count);
-    }
-
-    private static void Postfix_Dispose()
-    {
-        lock (PayloadLock)
-        {
-            ActivePayloads.Clear();
-        }
-    }
-
-    private static void RegisterPayload(byte[] buffer, int actualLength)
-    {
-        lock (PayloadLock)
-        {
-            // Keep at most 4 entries so cancelled saves can never accumulate stale references.
-            for (int i = ActivePayloads.Count - 1; i >= 0; i--)
-            {
-                if (ReferenceEquals(ActivePayloads[i].Buffer, buffer))
-                    ActivePayloads.RemoveAt(i);
-            }
-
-            if (ActivePayloads.Count >= 4)
-                ActivePayloads.RemoveAt(0);
-
-            ActivePayloads.Add(new PayloadEntry(buffer, actualLength));
-        }
-    }
-
-    private static bool TryGetPayloadLength(byte[] buffer, out int actualLength)
-    {
-        lock (PayloadLock)
-        {
-            for (int i = ActivePayloads.Count - 1; i >= 0; i--)
-            {
-                if (ReferenceEquals(ActivePayloads[i].Buffer, buffer))
-                {
-                    actualLength = ActivePayloads[i].ActualLength;
-                    return true;
-                }
-            }
-        }
-
-        actualLength = 0;
-        return false;
     }
 
     private static void UpdateObservedCapacity(ref int observedCapacity, int actualLength, int limit)

@@ -39,14 +39,17 @@ public abstract class NpcFacade : NPC, IRewriteFacade
     public static NPC Constructor(AnimatedSprite sprite, Vector2 position, string defaultMap, int facingDir, string name, Dictionary<int, int[]> schedule, Texture2D portrait, bool eventActor, string? syncedPortraitPath = null)
     {
         NPC npc = new(sprite, position, defaultMap, facingDir, name, portrait, eventActor);
+        ApplySyncedPortrait(npc, syncedPortraitPath);
+        return npc;
+    }
 
+    public static void ApplySyncedPortrait(NPC npc, string? syncedPortraitPath)
+    {
         if (!string.IsNullOrWhiteSpace(syncedPortraitPath))
         {
             npc.Portrait = Game1.content.Load<Texture2D>(syncedPortraitPath);
             npc.portraitOverridden = true;
         }
-
-        return npc;
     }
 
     public bool isBirthday(string season, int day)

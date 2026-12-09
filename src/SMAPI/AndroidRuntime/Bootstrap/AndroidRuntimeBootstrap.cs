@@ -1,6 +1,7 @@
 #if SMAPI_FOR_ANDROID
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
@@ -50,6 +51,7 @@ internal static class AndroidRuntimeBootstrap
         ApplyAllAnnotatedPatches();
 
         Harmony harmony = CoreHarmony!;
+        PatchHarmonyOriginalMethodFallback(harmony);
         PatchSkipInternalFilesMigration(harmony);
         AndroidAudioGuard.Init(harmony);
         AndroidLifecycleGuard.Init(harmony);
@@ -88,11 +90,140 @@ internal static class AndroidRuntimeBootstrap
         return false;
     }
 
+    [HarmonyPatch(typeof(LocalizedContentManager), nameof(LocalizedContentManager.CurrentLanguageCode), MethodType.Setter)]
+    [HarmonyTranspiler]
+    private static IEnumerable<CodeInstruction> TranspileLanguageChange(IEnumerable<CodeInstruction> instructions)
+    {
+        MethodInfo invoke = AccessTools.Method(typeof(LocalizedContentManager.LanguageChangedHandler), nameof(LocalizedContentManager.LanguageChangedHandler.Invoke));
+        MethodInfo replacement = AccessTools.Method(typeof(AndroidRuntimeBootstrap), nameof(InvokeLanguageChangeHandlers));
+        bool patched = false;
+
+        foreach (CodeInstruction instruction in instructions)
+        {
+            if (instruction.Calls(invoke))
+            {
+                instruction.opcode = OpCodes.Call;
+                instruction.operand = replacement;
+                patched = true;
+            }
+
+            yield return instruction;
+        }
+
+        if (!patched)
+            SCore.Instance?.SMAPIMonitor.Log("Could not find the OnLanguageChange invocation in LocalizedContentManager.CurrentLanguageCode.", LogLevel.Warn);
+    }
+
+    private static void InvokeLanguageChangeHandlers(LocalizedContentManager.LanguageChangedHandler handlers, LocalizedContentManager.LanguageCode code)
+    {
+        foreach (LocalizedContentManager.LanguageChangedHandler handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(code);
+            }
+            catch (Exception ex)
+            {
+                MethodInfo method = handler.Method;
+                SCore.Instance?.SMAPIMonitor.Log($"OnLanguageChange subscriber '{method.DeclaringType?.FullName}.{method.Name}' in '{method.Module.Assembly.GetName().Name}' failed: {ex.GetLogSummary()}", LogLevel.Error);
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(Options), "setToDefaults_Mobile")]
     [HarmonyPostfix]
     private static void SetDefaultMobileDateTimeScale(Options __instance)
     {
         __instance.dateTimeScale = 1.1f;
+    }
+
+    [HarmonyPatch(typeof(Game1), "takeMapScreenshot", [typeof(GameLocation), typeof(float), typeof(string), typeof(Action)])]
+    [HarmonyPrefix]
+    private static void EnsureMapScreenshotDirectory(string screenshot_name)
+    {
+        if (string.IsNullOrWhiteSpace(screenshot_name))
+            return;
+
+        string? baseDir = Game1.screenshotsPath;
+        if (string.IsNullOrWhiteSpace(baseDir))
+            return;
+
+        try
+        {
+            string fullPath = Path.Combine(baseDir, screenshot_name + ".png");
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+                Directory.CreateDirectory(dir);
+        }
+        catch (Exception ex)
+        {
+            SCore.Instance?.SMAPIMonitor.Log($"Failed to create screenshot directory for '{screenshot_name}': {ex.Message}", LogLevel.Trace);
+        }
+    }
+
+    private static void PatchHarmonyOriginalMethodFallback(Harmony harmony)
+    {
+        try
+        {
+            Type? patchToolsType = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchTools");
+            MethodInfo? target = patchToolsType?.GetMethod("GetOriginalMethod", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (target is null)
+            {
+                SCore.Instance.SMAPIMonitor.Log("HarmonyLib.PatchTools.GetOriginalMethod not found; skipping attribute patch signature fallback.", LogLevel.Trace);
+                return;
+            }
+
+            harmony.Patch(target, postfix: new HarmonyMethod(typeof(AndroidRuntimeBootstrap), nameof(PostfixHarmonyGetOriginalMethod)));
+        }
+        catch (Exception ex)
+        {
+            SCore.Instance.SMAPIMonitor.Log($"Failed to patch HarmonyLib.PatchTools.GetOriginalMethod: {ex}", LogLevel.Warn);
+        }
+    }
+
+    private static void PostfixHarmonyGetOriginalMethod(HarmonyMethod? attr, ref MethodBase? __result)
+    {
+        if (__result is not null || attr?.declaringType is null)
+            return;
+
+        try
+        {
+            MethodType methodType = attr.methodType ?? MethodType.Normal;
+            switch (methodType)
+            {
+                case MethodType.Normal:
+                    if (!string.IsNullOrEmpty(attr.methodName))
+                        __result = AndroidReflectionBridge.ResolveCompatibleMethod(attr.declaringType, attr.methodName, attr.argumentTypes, declaredOnly: true);
+                    break;
+
+                case MethodType.Constructor:
+                    if (attr.argumentTypes is not null)
+                        __result = AndroidReflectionBridge.GetConstructorByTypes(attr.declaringType, attr.argumentTypes);
+                    break;
+
+                case MethodType.Enumerator:
+                    if (!string.IsNullOrEmpty(attr.methodName))
+                    {
+                        MethodInfo? method = AndroidReflectionBridge.ResolveCompatibleMethod(attr.declaringType, attr.methodName, attr.argumentTypes, declaredOnly: true);
+                        if (method is not null)
+                            __result = AccessTools.EnumeratorMoveNext(method);
+                    }
+                    break;
+
+                case MethodType.Async:
+                    if (!string.IsNullOrEmpty(attr.methodName))
+                    {
+                        MethodInfo? method = AndroidReflectionBridge.ResolveCompatibleMethod(attr.declaringType, attr.methodName, attr.argumentTypes, declaredOnly: true);
+                        if (method is not null)
+                            __result = AccessTools.AsyncMoveNext(method);
+                    }
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            SCore.Instance?.SMAPIMonitor.Log($"Harmony attribute signature fallback failed for {attr.declaringType.FullName}.{attr.methodName}: {ex.Message}", LogLevel.Trace);
+        }
     }
 
     private static void PatchSkipInternalFilesMigration(Harmony harmony)

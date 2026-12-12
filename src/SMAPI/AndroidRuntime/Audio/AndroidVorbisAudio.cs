@@ -1,6 +1,5 @@
 #if SMAPI_FOR_ANDROID
 using System;
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -53,7 +52,7 @@ public class AndroidOggStreamEffect : SoundEffect
         {
             using FileStream stream = File.OpenRead(key.FullPath);
             using VorbisReader reader = new(stream);
-            AudioChannels ch = reader.Channels == 2 ? AudioChannels.Stereo : AudioChannels.Mono;
+            AudioChannels ch = reader.Channels == 1 ? AudioChannels.Mono : AudioChannels.Stereo;
             return new VorbisStreamMetadata(reader.SampleRate, ch, reader.TotalSamples);
         }));
 
@@ -223,10 +222,12 @@ public class AndroidOggStreamEffect : SoundEffect
 
                 using FileStream stream = File.OpenRead(this.path);
                 using VorbisReader reader = new(stream);
-                float[] samples = new float[ChunkSamples];
+                int sourceChannels = Math.Max(1, reader.Channels);
+                int framesPerChunk = Math.Max(1, ChunkSamples / this.channelCount);
+                float[] samples = new float[framesPerChunk * sourceChannels];
                 byte[][] ring = new byte[RingBufferCount][];
                 for (int i = 0; i < ring.Length; i++)
-                    ring[i] = new byte[ChunkSamples * sizeof(short)];
+                    ring[i] = new byte[framesPerChunk * this.channelCount * sizeof(short)];
 
                 int writeIndex = 0;
                 bool decodedSamples = false;
@@ -242,7 +243,7 @@ public class AndroidOggStreamEffect : SoundEffect
                     }
 
                     int read = reader.ReadSamples(samples, 0, samples.Length);
-                    read -= read % this.channelCount;
+                    read -= read % sourceChannels;
                     if (read == 0)
                     {
                         if (!decodedSamples || remainingLoops == 0)
@@ -257,10 +258,11 @@ public class AndroidOggStreamEffect : SoundEffect
                     }
 
                     decodedSamples = true;
+                    int frames = read / sourceChannels;
                     byte[] buffer = ring[writeIndex];
                     writeIndex = (writeIndex + 1) % ring.Length;
-                    int byteCount = read * sizeof(short);
-                    ConvertFloatToPcm16(samples.AsSpan(0, read), buffer.AsSpan(0, byteCount));
+                    int byteCount = frames * this.channelCount * sizeof(short);
+                    AudioPcmCache.ConvertFloatFramesToPcm16(samples.AsSpan(0, read), sourceChannels, buffer.AsSpan(0, byteCount));
 
                     bool wasEmpty;
                     lock (playback)
@@ -317,15 +319,6 @@ public class AndroidOggStreamEffect : SoundEffect
             public volatile bool Cancelled;
             public bool DecoderFinished;
             public Thread? Decoder;
-        }
-    }
-
-    private static void ConvertFloatToPcm16(ReadOnlySpan<float> samples, Span<byte> pcmBytes)
-    {
-        for (int i = 0; i < samples.Length; i++)
-        {
-            int clamped = Math.Clamp((int)(samples[i] * 32767f), short.MinValue, short.MaxValue);
-            BinaryPrimitives.WriteInt16LittleEndian(pcmBytes.Slice(i * sizeof(short), sizeof(short)), (short)clamped);
         }
     }
 }

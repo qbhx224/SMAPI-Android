@@ -49,7 +49,7 @@
   <Import Project="..\..\build\common.targets" />
 
   <PropertyGroup>
-    <FileVersion>4.5.2.9</FileVersion>
+    <FileVersion>4.5.2.10</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>

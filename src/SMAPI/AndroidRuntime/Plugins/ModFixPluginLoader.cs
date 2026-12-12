@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using StardewModdingAPI.Framework;
@@ -15,6 +16,18 @@ namespace StardewModdingAPI.AndroidRuntime.Plugins;
 /// </summary>
 internal static class ModFixPluginLoader
 {
+    private static readonly HashSet<string> SkippedDataDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "QuickSaves",
+        "RollingBackups",
+        "rolling",
+        "morning_hold",
+        "Presets",
+        "Backups",
+        "Cache",
+        "Logs"
+    };
+
     public static void LoadPlugins(IMobileFixRegistry registry)
     {
         var monitor = SCore.Instance.SMAPIMonitor;
@@ -22,8 +35,8 @@ internal static class ModFixPluginLoader
         if (!Directory.Exists(dir))
             return;
 
-        string[] dlls = Directory.GetFiles(dir, "*.dll", SearchOption.AllDirectories);
-        Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
+        List<string> dlls = DiscoverPluginDlls(dir);
+        dlls.Sort(StringComparer.OrdinalIgnoreCase);
 
         int loaded = 0;
         int failed = 0;
@@ -62,5 +75,35 @@ internal static class ModFixPluginLoader
             }
         }
         monitor.Log($"Mod fix plugins loaded: {loaded}, failed/skipped: {failed}");
+    }
+
+    private static List<string> DiscoverPluginDlls(string root)
+    {
+        var results = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            string current = pending.Pop();
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(current, "*.dll"))
+                    results.Add(file);
+            }
+            catch { }
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(current))
+                {
+                    string name = Path.GetFileName(subDir);
+                    if (name.StartsWith('.') || SkippedDataDirectories.Contains(name))
+                        continue;
+                    pending.Push(subDir);
+                }
+            }
+            catch { }
+        }
+        return results;
     }
 }

@@ -80,23 +80,24 @@ internal static class AudioPcmCache
         using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
         using VorbisReader reader = new(stream, closeOnDispose: true);
 
-        int channels = reader.Channels;
+        int sourceChannels = reader.Channels;
         int sampleRate = reader.SampleRate;
         long totalSamplesLong = reader.TotalSamples;
         TimeSpan duration = reader.TotalTime;
 
-        AudioChannels audioChannels = channels == 1 ? AudioChannels.Mono : AudioChannels.Stereo;
+        AudioChannels audioChannels = sourceChannels == 1 ? AudioChannels.Mono : AudioChannels.Stereo;
+        int outputChannels = (int)audioChannels;
         int expectedSampleValues = totalSamplesLong > 0
-            ? checked((int)(totalSamplesLong * channels))
-            : DecodeChunkSamples * channels;
+            ? checked((int)(totalSamplesLong * outputChannels))
+            : DecodeChunkSamples * outputChannels;
 
         byte[] pcm = new byte[checked(expectedSampleValues * 2)];
-        float[] chunk = ArrayPool<float>.Shared.Rent(DecodeChunkSamples * channels);
+        float[] chunk = ArrayPool<float>.Shared.Rent(DecodeChunkSamples * sourceChannels);
 
         try
         {
             int byteOffset = 0;
-            int totalValuesRead = 0;
+            int totalFramesRead = 0;
 
             while (true)
             {
@@ -104,23 +105,27 @@ internal static class AudioPcmCache
                 if (read <= 0)
                     break;
 
-                int neededBytes = checked(byteOffset + (read * 2));
+                int frames = sourceChannels > 0 ? read / sourceChannels : 0;
+                if (frames <= 0)
+                    break;
+
+                int outValues = frames * outputChannels;
+                int neededBytes = checked(byteOffset + (outValues * 2));
                 if (neededBytes > pcm.Length)
                 {
                     int nextSize = Math.Max(neededBytes, pcm.Length * 2);
                     Array.Resize(ref pcm, nextSize);
                 }
 
-                ConvertFloatChunkToPcm16(chunk, read, pcm, byteOffset);
+                ConvertFloatFramesToPcm16(chunk.AsSpan(0, frames * sourceChannels), sourceChannels, pcm.AsSpan(byteOffset, outValues * 2));
                 byteOffset = neededBytes;
-                totalValuesRead += read;
+                totalFramesRead += frames;
             }
 
             if (byteOffset != pcm.Length)
                 Array.Resize(ref pcm, byteOffset);
 
-            int sampleCount = channels > 0 ? totalValuesRead / channels : 0;
-            return new DecodedPcmAudio(pcm, sampleRate, audioChannels, sampleCount, duration);
+            return new DecodedPcmAudio(pcm, sampleRate, audioChannels, totalFramesRead, duration);
         }
         finally
         {
@@ -128,20 +133,66 @@ internal static class AudioPcmCache
         }
     }
 
-    private static void ConvertFloatChunkToPcm16(float[] src, int count, byte[] dst, int dstOffset)
+    internal static void ConvertFloatFramesToPcm16(ReadOnlySpan<float> src, int sourceChannels, Span<byte> dst)
     {
-        int outIdx = dstOffset;
-        for (int i = 0; i < count; i++)
+        if (sourceChannels <= 2)
         {
-            int sample = (int)(src[i] * 32767f);
-            if (sample > 32767)
-                sample = 32767;
-            else if (sample < -32768)
-                sample = -32768;
+            int outIdx = 0;
+            for (int i = 0; i < src.Length; i++)
+            {
+                int sample = Math.Clamp((int)(src[i] * 32767f), short.MinValue, short.MaxValue);
+                dst[outIdx] = (byte)sample;
+                dst[outIdx + 1] = (byte)(sample >> 8);
+                outIdx += 2;
+            }
+            return;
+        }
 
-            dst[outIdx] = (byte)sample;
-            dst[outIdx + 1] = (byte)(sample >> 8);
-            outIdx += 2;
+        const float CenterOrSurroundGain = 0.70710678f;
+        int frames = src.Length / sourceChannels;
+        int dstOffset = 0;
+        for (int f = 0; f < frames; f++)
+        {
+            int baseIdx = f * sourceChannels;
+            float left;
+            float right;
+            if (sourceChannels == 6)
+            {
+                // Standard Vorbis 5.1 layout: FL(0), C(1), FR(2), BL(3), BR(4), LFE(5)
+                float center = src[baseIdx + 1] * CenterOrSurroundGain;
+                left = src[baseIdx + 0] + center + (src[baseIdx + 3] * CenterOrSurroundGain);
+                right = src[baseIdx + 2] + center + (src[baseIdx + 4] * CenterOrSurroundGain);
+            }
+            else
+            {
+                left = 0f;
+                right = 0f;
+                int leftCount = 0;
+                int rightCount = 0;
+                for (int c = 0; c < sourceChannels; c++)
+                {
+                    if ((c & 1) == 0)
+                    {
+                        left += src[baseIdx + c];
+                        leftCount++;
+                    }
+                    else
+                    {
+                        right += src[baseIdx + c];
+                        rightCount++;
+                    }
+                }
+                if (leftCount > 0) left /= leftCount;
+                if (rightCount > 0) right /= rightCount;
+            }
+
+            int lSample = Math.Clamp((int)(Math.Clamp(left, -1f, 1f) * 32767f), short.MinValue, short.MaxValue);
+            int rSample = Math.Clamp((int)(Math.Clamp(right, -1f, 1f) * 32767f), short.MinValue, short.MaxValue);
+            dst[dstOffset] = (byte)lSample;
+            dst[dstOffset + 1] = (byte)(lSample >> 8);
+            dst[dstOffset + 2] = (byte)rSample;
+            dst[dstOffset + 3] = (byte)(rSample >> 8);
+            dstOffset += 4;
         }
     }
 

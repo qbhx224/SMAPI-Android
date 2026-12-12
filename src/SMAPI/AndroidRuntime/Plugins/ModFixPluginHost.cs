@@ -91,13 +91,22 @@ internal sealed class ModFixPluginHost : IMobileFixRegistry
     {
         add
         {
-            SCore.OnRenderedStepDelegate wrapped = (step, _, _) => value((MobileRenderStep)(int)step);
+            if (value is null)
+                return;
+            SCore.OnRenderedStepDelegate wrapped;
             lock (this.syncLock)
+            {
+                if (this.renderStepHandlerMap.ContainsKey(value))
+                    return;
+                wrapped = (step, _, _) => value((MobileRenderStep)(int)step);
                 this.renderStepHandlerMap[value] = wrapped;
+            }
             SCore.OnRenderedStepEvent += wrapped;
         }
         remove
         {
+            if (value is null)
+                return;
             SCore.OnRenderedStepDelegate? wrapped;
             lock (this.syncLock)
                 this.renderStepHandlerMap.Remove(value, out wrapped);
@@ -168,9 +177,14 @@ internal sealed class ModFixPluginHost : IMobileFixRegistry
     void IMobileFixRegistry.RegisterOnGameUpdating(Func<GameTime, bool> callback)
     {
         ArgumentNullException.ThrowIfNull(callback);
-        AndroidGameLoopHost.TickCallback wrapped = time => callback(time);
+        AndroidGameLoopHost.TickCallback wrapped;
         lock (this.syncLock)
+        {
+            if (this.tickHandlerMap.ContainsKey(callback))
+                return;
+            wrapped = time => callback(time);
             this.tickHandlerMap[callback] = wrapped;
+        }
         AndroidGameLoopHost.RegisterTick(wrapped);
     }
 

@@ -46,8 +46,7 @@ internal sealed class AndroidSaveArchiveService
         try
         {
             FileInfo zipFile = new(Path.Combine(backupRoot.FullName, this.archiveStem + ".zip"));
-            DirectoryInfo stagingDir = new(Path.Combine(backupRoot.FullName, this.archiveStem));
-            if (zipFile.Exists || stagingDir.Exists)
+            if (zipFile.Exists)
             {
                 this.Monitor.Log("Daily save backup already exists.");
                 return;
@@ -71,18 +70,28 @@ internal sealed class AndroidSaveArchiveService
                 return;
             }
 
-            foreach (DirectoryInfo saveFolder in saveFolders)
-                CopyDirectoryRecursive(saveFolder, Path.Combine(stagingDir.FullName, saveFolder.Name));
+            string token = Guid.NewGuid().ToString("N");
+            DirectoryInfo stagingDir = new(Path.Combine(backupRoot.FullName, $".tmp-{this.archiveStem}-{token}"));
+            string tempZipPath = Path.Combine(backupRoot.FullName, $".tmp-{this.archiveStem}-{token}.zip");
 
             try
             {
-                ZipFile.CreateFromDirectory(stagingDir.FullName, zipFile.FullName, CompressionLevel.Fastest, includeBaseDirectory: false);
-                stagingDir.Delete(recursive: true);
+                foreach (DirectoryInfo saveFolder in saveFolders)
+                    CopyDirectoryRecursive(saveFolder, Path.Combine(stagingDir.FullName, saveFolder.Name));
+
+                ZipFile.CreateFromDirectory(stagingDir.FullName, tempZipPath, CompressionLevel.Fastest, includeBaseDirectory: false);
+                VerifyArchive(tempZipPath);
+                File.Move(tempZipPath, zipFile.FullName, overwrite: true);
                 this.Monitor.Log($"Backed up saves to {zipFile.FullName}.");
             }
             catch (Exception compressEx)
             {
-                this.Monitor.Log($"Backed up saves to {stagingDir.FullName} (compression failed: {compressEx.Message}).");
+                TryDeleteFile(tempZipPath);
+                this.Monitor.Log($"Couldn't complete daily save backup (will retry on next launch): {compressEx.Message}", LogLevel.Warn);
+            }
+            finally
+            {
+                TryDeleteDirectory(stagingDir.FullName);
             }
         }
         catch (Exception ex)
@@ -96,7 +105,22 @@ internal sealed class AndroidSaveArchiveService
     {
         try
         {
-            foreach (FileSystemInfo stale in backupRoot.GetFileSystemInfos().OrderByDescending(static e => e.CreationTimeUtc).Skip(RetainedBackupCount))
+            foreach (FileSystemInfo entry in backupRoot.GetFileSystemInfos())
+            {
+                if (entry.Name.StartsWith(".tmp-", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (entry is DirectoryInfo tmpDir)
+                        TryDeleteDirectory(tmpDir.FullName);
+                    else
+                        TryDeleteFile(entry.FullName);
+                }
+            }
+
+            foreach (FileSystemInfo stale in backupRoot
+                .GetFileSystemInfos()
+                .Where(static e => !e.Name.StartsWith(".tmp-", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(static e => e.CreationTimeUtc)
+                .Skip(RetainedBackupCount))
             {
                 try
                 {
@@ -132,6 +156,33 @@ internal sealed class AndroidSaveArchiveService
 
         foreach (DirectoryInfo child in source.EnumerateDirectories())
             CopyDirectoryRecursive(child, Path.Combine(destinationPath, child.Name));
+    }
+
+    private static void VerifyArchive(string zipPath)
+    {
+        using ZipArchive archive = ZipFile.OpenRead(zipPath);
+        if (!archive.Entries.Any(static e => e.Length > 0))
+            throw new InvalidDataException("Generated save backup archive contains no non-empty entries.");
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch { }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch { }
     }
 }
 #endif

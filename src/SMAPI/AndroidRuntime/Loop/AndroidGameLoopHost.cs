@@ -39,8 +39,19 @@ internal static class AndroidGameLoopHost
         TickCallback[] snapshot = TickCallbacks.Current;
         for (int i = 0; i < snapshot.Length; i++)
         {
-            if (snapshot[i](gameTime))
-                SkipOriginalUpdate = true;
+            TickCallback callback = snapshot[i];
+            try
+            {
+                if (callback(gameTime))
+                    SkipOriginalUpdate = true;
+            }
+            catch (Exception ex)
+            {
+                string source = callback.Method.DeclaringType is { } declaring
+                    ? $"{declaring.FullName}.{callback.Method.Name}"
+                    : callback.Method.Name;
+                SCore.Instance?.SMAPIMonitor?.Log($"Unhandled exception in game update tick callback ({source}): {ex}", LogLevel.Error);
+            }
         }
     }
 

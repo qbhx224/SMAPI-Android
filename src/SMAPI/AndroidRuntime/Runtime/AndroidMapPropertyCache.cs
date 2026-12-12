@@ -91,13 +91,13 @@ internal static class AndroidMapPropertyCache
             return Array.Empty<string>();
 
         if (TokenCache.TryGetValue(value, out string[]? cached))
-            return cached;
+            return cached.Length == 0 ? Array.Empty<string>() : (string[])cached.Clone();
 
         string[] parsed = ArgUtility.SplitBySpace(value);
         if (TokenCache.Count >= MaxEntries)
             TokenCache.Clear();
         TokenCache[value] = parsed;
-        return parsed;
+        return parsed.Length == 0 ? Array.Empty<string>() : (string[])parsed.Clone();
     }
 }
 #endif

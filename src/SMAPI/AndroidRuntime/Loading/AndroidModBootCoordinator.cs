@@ -115,7 +115,7 @@ internal static class AndroidModBootCoordinator
         activeOverlaySessions++;
         ClearScreenLines();
         AndroidHostActivity.SetLoadingInputBlocked(true);
-        AndroidHostActivity.ReportStartupProgress("正在加载 SMAPI 模组与游戏内容...", 0, false);
+        AndroidHostActivity.ReportStartupProgress(System.AppContext.GetData("ReSDW.Startup.Loading") as string ?? "正在加载 SMAPI 模组与游戏内容...", 0, false);
     }
 
     internal static void EndStartupOverlay()
@@ -139,7 +139,7 @@ internal static class AndroidModBootCoordinator
 
         ClearScreenLines();
         AndroidHostActivity.SetLoadingInputBlocked(false);
-        AndroidHostActivity.ReportStartupProgress("启动完成", 0, true);
+        AndroidHostActivity.ReportStartupProgress(System.AppContext.GetData("ReSDW.Startup.Ready") as string ?? "启动完成", 0, true);
     }
 
     private static void ClearScreenLines()

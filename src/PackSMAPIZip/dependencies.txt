@@ -17,4 +17,3 @@ Mono.Cecil.Pdb.dll
 Mono.Cecil.Rocks.dll
 NVorbis.dll
 TextCopy.dll
-SkiaSharp.dll

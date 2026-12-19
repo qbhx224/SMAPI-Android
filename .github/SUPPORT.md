@@ -1,3 +1,2 @@
-GitHub issues are only used for SMAPI development tasks.
-
-To get help with SMAPI problems, see 'get help' on [the SMAPI website](https://smapi.io/) instead.
+- For **Android / ReSDW Launcher** issues (crashes, Android compatibility, core download/install), please open an issue at [qbhx224/ReSDW-Launcher Issues](https://github.com/qbhx224/ReSDW-Launcher/issues).
+- For **upstream PC SMAPI** questions, see [smapi.io](https://smapi.io/) or [Pathoschild/SMAPI](https://github.com/Pathoschild/SMAPI).

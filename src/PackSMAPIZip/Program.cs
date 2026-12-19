@@ -18,16 +18,17 @@ internal class Program
         string version = RawApiVersionForAndroidField.Constant as string;
         return version;
     }
-    static async Task Main(string[] args)
+    static async Task<int> Main(string[] args)
     {
         try
         {
             await StartRunPack(args);
+            return 0;
         }
         catch (Exception ex)
         {
-            Console.WriteLine(ex);
-            Console.Read();
+            Console.Error.WriteLine(ex);
+            return 1;
         }
     }
 

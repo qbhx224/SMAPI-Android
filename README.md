@@ -4,7 +4,7 @@
 
 > - **玩家安装**：请直接通过 [ReSDW Launcher](https://github.com/qbhx224/ReSDW-Launcher) 的「SMAPI」页面在线下载或更新核心，无需自行编译。
 > - **问题反馈**：Android 端适配、闪退或启动器相关问题请统一提交至 [ReSDW-Launcher Issues](https://github.com/qbhx224/ReSDW-Launcher/issues)，避免打扰上游 PC SMAPI 维护者。
-> - **版本说明**：`RawApiVersion = 4.5.2` 严格锚定上游 PC SMAPI 4.5.2 API 基线（用于 Mod 的 `MinimumApiVersion` 检查）；`RawApiVersionForAndroid`（如 `4.5.2.3`）与 `FileVersion` 为 Android 移植完整构建版本号，详见 [`src/SMAPI/Constants.cs`](src/SMAPI/Constants.cs)。
+> - **版本说明**：`RawApiVersion = 4.5.2` 严格锚定上游 PC SMAPI 4.5.2 API 基线（用于 Mod 的 `MinimumApiVersion` 检查）；`RawApiVersionForAndroid`（如 `4.5.2.5`）与 `FileVersion` 为 Android 移植完整构建版本号，详见 [`src/SMAPI/Constants.cs`](src/SMAPI/Constants.cs)。
 
 ## 架构与核心特性
 

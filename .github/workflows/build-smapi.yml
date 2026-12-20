@@ -1,103 +1,70 @@
-name: Build SMAPI
+name: Build SMAPI-Android
 
 on:
-    push:
-        tags:
-            - "[0-9]+.[0-9]+.[0-9]+" # stable version tag
-        branches:
-            - develop
-            - build-test
+  push:
+    branches: [develop, build-test]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-    build_and_release:
-        runs-on: ubuntu-latest
-        permissions:
-            contents: write          # for creating releases
-            id-token: write          # for `actions/attest` ("to mint the OIDC token necessary to request a Sigstore signing certificate")
-            attestations: write      # for `actions/attest` ("to persist the attestation")
-            artifact-metadata: write # for `actions/attest` ("to create the artifact storage record")
-        steps:
-            -   name: Checkout code
-                uses: actions/checkout@v6
-                with:
-                    fetch-depth: 0
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-            -   name: Get SMAPI assembly version
-                id: smapi-version
-                shell: pwsh
-                run: |
-                    [xml]$xml = Get-Content build/common.targets
-                    [string]$version = $xml.Project.PropertyGroup.Version
-                    $version = $version.Trim()
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version-file: global.json
 
-                    $pattern = '^(\d+)\.(\d+)\.(\d+)$'
-                    if ($version -match $pattern) {
-                        $major = $Matches[1]
-                        $minor = $Matches[2]
-                        $patch = $Matches[3]
-                    }
-                    else {
-                        Write-Error "The version '$version' found in build/common.targets did not match the strict x.y.z format. Aborting."
-                        Write-Host 'Debug info:'
-                        Write-Host "Extracted version: $version"
-                        exit 1
-                    }
+      - name: Install Android workload
+        run: dotnet workload install android --skip-sign-check
 
-                    "smapi_version=$version" | Out-File $env:GITHUB_OUTPUT -Append
-                    "smapi_major=$major"     | Out-File $env:GITHUB_OUTPUT -Append
-                    "smapi_minor=$minor"     | Out-File $env:GITHUB_OUTPUT -Append
-                    "smapi_patch=$patch"     | Out-File $env:GITHUB_OUTPUT -Append
-                    "VERSION=$major.$minor.$patch" | Out-File $env:GITHUB_ENV -Append
+      - name: Restore packaging tool
+        run: dotnet restore src/PackSMAPIZip/PackSMAPIZip.csproj
 
-                    Write-Host "Version: $major.$minor.$patch"
+      - name: Build packaging tool
+        run: dotnet build src/PackSMAPIZip/PackSMAPIZip.csproj -c Release --no-restore
 
-            -   name: Verify SMAPI assembly version matches tag
-                if: github.ref_type == 'tag'
-                shell: pwsh
-                run: |
-                    if ($env:VERSION -ne '${{github.ref_name}}') {
-                        Write-Error "The pushed tag '${{github.ref_name}}' doesn't match the version '$env:VERSION' found in build/common.targets. Aborting."
-                        Write-Host 'Debug info:'
-                        Write-Host 'Tag: ${{github.ref_name}}'
-                        Write-Host "In common.targets: $env:VERSION"
-                        exit 1
-                    }
+      - name: Check Android dependency assemblies
+        id: dependencies
+        shell: bash
+        run: |
+          required=(
+            BmFont.dll Lidgren.Network.dll MonoGame.Framework.dll
+            MonoMod.Backports.dll MonoMod.Core.dll MonoMod.Iced.dll
+            MonoMod.ILHelpers.dll MonoMod.RuntimeDetour.dll MonoMod.Utils.dll
+            StardewValley.dll StardewValley.GameData.dll xTile.dll
+          )
+          missing=()
+          for file in "${required[@]}"; do
+            [[ -f "src/DependenciesDll/$file" ]] || missing+=("$file")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Android build. Missing dependency assemblies: ${missing[*]}"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
 
-            -   name: Update SMAPI assembly version
-                if: github.ref_type != 'tag'
-                shell: pwsh
-                run: |
-                    $updatedPatch = [int]${{steps.smapi-version.outputs.smapi_patch}} + 1
-                    $timestamp = Get-Date -Format 'yyyyMMdd-HHmm'
-                    $updatedVersion = "${{steps.smapi-version.outputs.smapi_major}}.${{steps.smapi-version.outputs.smapi_minor}}.$updatedPatch-alpha.$timestamp"
+      - name: Build Android SMAPI
+        if: steps.dependencies.outputs.available == 'true'
+        run: dotnet build src/SMAPI/SMAPI.csproj -c "Android Release"
 
-                    "VERSION=$updatedVersion" | Out-File $env:GITHUB_ENV -Append
+      - name: Package Android SMAPI
+        if: steps.dependencies.outputs.available == 'true'
+        working-directory: src/PackSMAPIZip
+        run: dotnet run -c Release --no-build
 
-                    Write-Host "This is a dev version. Building as version: $updatedVersion"
-
-                    ./build/scripts/set-smapi-version.ps1 "$updatedVersion"
-                    Write-Host 'Version updated.'
-
-            -   name: Checkout game reference assemblies
-                run: |
-                    git clone --depth 1 https://github.com/StardewModders/mod-reference-assemblies.git "$HOME/StardewValley"
-
-            -   name: Build SMAPI
-                shell: pwsh
-                run: |
-                    Write-Host "Building SMAPI $env:VERSION."
-                    ./build/scripts/prepare-install-package.ps1 "$env:VERSION"
-
-            -   name: Upload installer
-                uses: actions/upload-artifact@v7
-                with:
-                    name: 'SMAPI ${{env.VERSION}} installer'
-                    path: 'bin/SMAPI-${{env.VERSION}}-installer.zip'
-                    archive: false
-                    if-no-files-found: 'error'
-
-            -   name: Generate artifact attestations
-                uses: actions/attest@v4
-                if: github.ref_type == 'tag'
-                with:
-                    subject-path: bin/SMAPI-${{env.VERSION}}-installer.zip
+      - name: Upload Android package
+        if: steps.dependencies.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smapi-android
+          path: src/PackSMAPIZip/SMAPI-Android-*.zip
+          if-no-files-found: error

@@ -3,7 +3,7 @@ name: Build SMAPI-Android
 on:
   push:
     branches: [develop, build-test]
-    tags: ['[0-9]+.[0-9]+.[0-9]+']
+    tags: ['*.*.*']
   pull_request:
   workflow_dispatch:
 
@@ -68,3 +68,4 @@ jobs:
           name: smapi-android
           path: src/PackSMAPIZip/SMAPI-Android-*.zip
           if-no-files-found: error
+

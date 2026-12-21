@@ -96,6 +96,27 @@ public class MenuWithInventoryCompat : MenuWithInventory, IRewriteFacade
     }
 
     [HarmonyPostfix]
+    [HarmonyPatch(typeof(MenuWithInventory), MethodType.Constructor, [typeof(InventoryMenu.highlightThisItem), typeof(bool), typeof(bool), typeof(int), typeof(int), typeof(int), typeof(int)])]
+    private static void EnsureTrashCanInitialized(MenuWithInventory __instance, bool trashCan)
+    {
+        if (!trashCan || __instance.trashCan is not null)
+            return;
+
+        __instance.trashCan = new ClickableTextureComponent(
+            new Rectangle(__instance.xPositionOnScreen + __instance.width + 4, __instance.yPositionOnScreen + __instance.height - 192 - 32 - borderWidth - 104, 64, 104),
+            Game1.mouseCursors,
+            new Rectangle(564 + Game1.player.trashCanLevel * 18, 102, 18, 26),
+            4f
+        )
+        {
+            myID = 5948,
+            downNeighborID = 4857,
+            leftNeighborID = 12,
+            upNeighborID = 106
+        };
+    }
+
+    [HarmonyPostfix]
     [HarmonyPatch(typeof(MenuWithInventory), nameof(readyToClose))]
     private static void AllowCloseWithHeldItem(MenuWithInventory __instance, ref bool __result)
     {

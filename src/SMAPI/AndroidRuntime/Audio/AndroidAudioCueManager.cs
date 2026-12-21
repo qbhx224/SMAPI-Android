@@ -119,8 +119,19 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
         {
             var entries = new List<CueSnapshot>(this.cueModificationData.Count);
             var soundBank = (Game1.soundBank as SoundBankWrapper)?.UnwrapSoundBank();
+            var effectiveCueOwner = new Dictionary<string, string>(this.cueModificationData.Count, StringComparer.Ordinal);
             foreach (var (key, data) in this.cueModificationData)
             {
+                if (!string.IsNullOrEmpty(data.Id))
+                    effectiveCueOwner[data.Id] = key;
+            }
+            foreach (var (key, data) in this.cueModificationData)
+            {
+                if (!string.IsNullOrEmpty(data.Id)
+                    && effectiveCueOwner.TryGetValue(data.Id, out string? activeEntryKey)
+                    && !string.Equals(key, activeEntryKey, StringComparison.Ordinal))
+                    continue;
+
                 string? appliedSignature = this.appliedCueSignatures.TryGetValue(key, out string? signature)
                     && this.cueLoadedDict.TryGetValue(key, out CueDefinition? loadedCue)
                     && soundBank?.Exists(data.Id) == true
@@ -155,7 +166,8 @@ internal class AndroidAudioCueManager : AudioCueModificationManager
         string[] filePaths = data.FilePaths is { Count: > 0 } paths
             ? paths.Select(path => Path.GetFullPath(this.GetFilePath(path))).ToArray()
             : Array.Empty<string>();
-        return new CueSnapshot(key, data.Id, data.Category, data.Looped, data.UseReverb, data.StreamedVorbis, filePaths, appliedSignature);
+        bool preferStreaming = data.StreamedVorbis || string.Equals(data.Category, "Music", StringComparison.OrdinalIgnoreCase);
+        return new CueSnapshot(key, data.Id, data.Category, data.Looped, data.UseReverb, preferStreaming, filePaths, appliedSignature);
     }
 
     private static string ComputeCueSignature(CueSnapshot data)

@@ -90,6 +90,14 @@ internal static class AndroidRuntimeBootstrap
         return false;
     }
 
+    [HarmonyPatch(typeof(SaveGame), nameof(SaveGame.checkForAndLoadEmergencySave))]
+    [HarmonyPrefix]
+    private static bool DisableSaveGameEmergencyLoad(ref bool __result)
+    {
+        __result = false;
+        return false;
+    }
+
     [HarmonyPatch(typeof(LocalizedContentManager), nameof(LocalizedContentManager.CurrentLanguageCode), MethodType.Setter)]
     [HarmonyTranspiler]
     private static IEnumerable<CodeInstruction> TranspileLanguageChange(IEnumerable<CodeInstruction> instructions)

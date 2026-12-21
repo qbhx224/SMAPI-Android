@@ -22,13 +22,27 @@ internal static class AndroidModHooks
     private static readonly List<Task> ActiveBackgroundTasks = [];
     private static readonly object BackgroundLock = new();
     private static int activeBackgroundCount;
+    private static volatile bool loopInitialized;
 
     internal static double TaskBudgetMs { get; set; } = 8.0;
 
     private static IMonitor Monitor => SCore.Instance.SMAPIMonitor;
 
     internal static void Initialize()
-        => AndroidGameLoopHost.RegisterTick(OnGameTick);
+    {
+        loopInitialized = true;
+        AndroidGameLoopHost.RegisterTick(OnGameTick);
+    }
+
+    /// <summary>Safely enqueue an action onto the Stardew Valley game main thread once the loop is active.</summary>
+    public static bool TryEnqueueOnGameThread(Action callback, string? name = null)
+    {
+        if (!loopInitialized || callback is null)
+            return false;
+
+        EnqueueMainThreadTask(callback, name);
+        return true;
+    }
 
     internal static Task EnqueueMainThreadTask(Action callback, string? name = null)
         => EnqueueMainThreadTask(new Task(callback), name);

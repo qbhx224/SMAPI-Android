@@ -15,6 +15,7 @@ using StardewValley;
 using StardewValley.Menus;
 using StardewValley.Mobile;
 using StardewValley.Network;
+using StardewValley.Objects;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 using EmitOpCodes = System.Reflection.Emit.OpCodes;
 
@@ -27,6 +28,8 @@ public static class AndroidMenuCompat
     ** Fields
     *********/
     private static readonly ConditionalWeakTable<MenuWithInventory, StrongBox<int>> HoverAmounts = new();
+    private static readonly ConditionalWeakTable<ItemGrabMenu, StrongBox<int>> StorageSpaceTopBorderOffsets = new();
+    private static readonly FieldInfo? ItemGrabMenuSourceItemField = AccessTools.Field(typeof(ItemGrabMenu), "sourceItem");
     private static ClickableTextureComponent? OffscreenTrashCan;
 
 
@@ -77,6 +80,101 @@ public static class AndroidMenuCompat
     /// <summary>No-op setter for PC <c>CraftingPage.trashCan</c>.</summary>
     public static void CraftingPage_SetTrashCan(CraftingPage? menu, ClickableTextureComponent? value)
     {
+    }
+
+    /// <summary>Gets PC 1.6 <c>ItemGrabMenu.storageSpaceTopBorderOffset</c> backed per-instance.</summary>
+    public static int ItemGrabMenu_GetStorageSpaceTopBorderOffset(ItemGrabMenu? menu)
+    {
+        if (menu is null)
+            return 0;
+
+        return StorageSpaceTopBorderOffsets.TryGetValue(menu, out StrongBox<int>? box) ? box.Value : 0;
+    }
+
+    /// <summary>Sets PC 1.6 <c>ItemGrabMenu.storageSpaceTopBorderOffset</c> backed per-instance.</summary>
+    public static void ItemGrabMenu_SetStorageSpaceTopBorderOffset(ItemGrabMenu? menu, int value)
+    {
+        if (menu is null)
+            return;
+
+        StorageSpaceTopBorderOffsets.GetOrCreateValue(menu).Value = value;
+    }
+
+    /// <summary>Implements PC 1.6 <c>ItemGrabMenu.CanHaveColorPicker()</c>.</summary>
+    public static bool ItemGrabMenu_CanHaveColorPicker(ItemGrabMenu? menu)
+    {
+        return menu?.source == 1
+            && ItemGrabMenuSourceItemField?.GetValue(menu) is Chest chest
+            && chest.SpecialChestType is Chest.SpecialChestTypes.None or Chest.SpecialChestTypes.BigChest;
+    }
+
+    /// <summary>No-op shim for PC 1.6 <c>ItemGrabMenu.RepositionSideButtons()</c> on Android.</summary>
+    public static void ItemGrabMenu_RepositionSideButtons(ItemGrabMenu? menu)
+    {
+    }
+
+    /// <summary>No-op shim for PC 1.6 <c>ItemGrabMenu.SetupBorderNeighbors()</c> on Android.</summary>
+    public static void ItemGrabMenu_SetupBorderNeighbors(ItemGrabMenu? menu)
+    {
+    }
+
+    /// <summary>Implements PC 1.6 static <c>InventoryPage.ShouldShowJunimoNoteIcon()</c>.</summary>
+    public static bool InventoryPage_ShouldShowJunimoNoteIcon()
+    {
+        return Game1.player is not null
+            && Game1.MasterPlayer is not null
+            && Game1.player.hasOrWillReceiveMail("canReadJunimoText")
+            && !Game1.player.hasOrWillReceiveMail("JojaMember")
+            && !Game1.MasterPlayer.hasCompletedCommunityCenter();
+    }
+
+    /// <summary>Implements PC 1.6 static <c>DiscreteColorPicker.totalColors</c>.</summary>
+    public static int DiscreteColorPicker_GetTotalColors() => 21;
+
+    /// <summary>Implements PC 1.6 static <c>DiscreteColorPicker.getColorFromSelection(int)</c>.</summary>
+    public static Color DiscreteColorPicker_GetColorFromSelection(int selection)
+    {
+        return selection switch
+        {
+            1 => new Color(85, 85, 255),
+            2 => new Color(119, 191, 255),
+            3 => new Color(0, 170, 170),
+            4 => new Color(0, 234, 175),
+            5 => new Color(0, 170, 0),
+            6 => new Color(159, 236, 0),
+            7 => new Color(255, 234, 18),
+            8 => new Color(255, 167, 18),
+            9 => new Color(255, 105, 18),
+            10 => new Color(255, 0, 0),
+            11 => new Color(135, 0, 35),
+            12 => new Color(255, 173, 199),
+            13 => new Color(255, 117, 195),
+            14 => new Color(172, 0, 198),
+            15 => new Color(143, 0, 255),
+            16 => new Color(89, 11, 142),
+            17 => new Color(64, 64, 64),
+            18 => new Color(100, 100, 100),
+            19 => new Color(200, 200, 200),
+            20 => new Color(254, 254, 254),
+            _ => Color.Black
+        };
+    }
+
+    /// <summary>Implements PC 1.6 static <c>DiscreteColorPicker.getSelectionFromColor(Color)</c>.</summary>
+    public static int DiscreteColorPicker_GetSelectionFromColor(Color c)
+    {
+        for (int i = 0; i < 21; i++)
+        {
+            if (DiscreteColorPicker_GetColorFromSelection(i).Equals(c))
+                return i;
+        }
+        return 0;
+    }
+
+    /// <summary>Bridges PC 1.6 <c>new DiscreteColorPicker(int, int, Color, Item)</c> to Android's <c>int startingColor</c> constructor.</summary>
+    public static DiscreteColorPicker DiscreteColorPicker_Create(int xPosition, int yPosition, Color startingColor, Item? itemToDrawColored)
+    {
+        return new DiscreteColorPicker(xPosition, yPosition, DiscreteColorPicker_GetSelectionFromColor(startingColor), itemToDrawColored);
     }
 
     /// <summary>Implements PC <c>Multiplayer.farmerRoots()</c> returning <see cref="IEnumerable{T}"/> of <see cref="NetFarmerRoot"/>.</summary>
@@ -178,6 +276,9 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
     *********/
     private const string InventoryMenuFullName = "StardewValley.Menus.InventoryMenu";
     private const string MenuWithInventoryFullName = "StardewValley.Menus.MenuWithInventory";
+    private const string ItemGrabMenuFullName = "StardewValley.Menus.ItemGrabMenu";
+    private const string InventoryPageFullName = "StardewValley.Menus.InventoryPage";
+    private const string DiscreteColorPickerFullName = "StardewValley.Menus.DiscreteColorPicker";
     private const string CraftingPageFullName = "StardewValley.Menus.CraftingPage";
     private const string MultiplayerFullName = "StardewValley.Multiplayer";
 
@@ -186,6 +287,16 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
     private static readonly MethodInfo MenuWithInventorySetHoverAmountMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.MenuWithInventory_SetHoverAmount))!;
     private static readonly MethodInfo CraftingPageGetTrashCanMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_GetTrashCan))!;
     private static readonly MethodInfo CraftingPageSetTrashCanMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_SetTrashCan))!;
+    private static readonly MethodInfo ItemGrabMenuGetStorageSpaceTopBorderOffsetMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_GetStorageSpaceTopBorderOffset))!;
+    private static readonly MethodInfo ItemGrabMenuSetStorageSpaceTopBorderOffsetMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_SetStorageSpaceTopBorderOffset))!;
+    private static readonly MethodInfo ItemGrabMenuCanHaveColorPickerMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_CanHaveColorPicker))!;
+    private static readonly MethodInfo ItemGrabMenuRepositionSideButtonsMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_RepositionSideButtons))!;
+    private static readonly MethodInfo ItemGrabMenuSetupBorderNeighborsMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_SetupBorderNeighbors))!;
+    private static readonly MethodInfo InventoryPageShouldShowJunimoNoteIconMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.InventoryPage_ShouldShowJunimoNoteIcon))!;
+    private static readonly MethodInfo DiscreteColorPickerGetTotalColorsMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.DiscreteColorPicker_GetTotalColors))!;
+    private static readonly MethodInfo DiscreteColorPickerGetColorFromSelectionMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.DiscreteColorPicker_GetColorFromSelection))!;
+    private static readonly MethodInfo DiscreteColorPickerGetSelectionFromColorMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.DiscreteColorPicker_GetSelectionFromColor))!;
+    private static readonly MethodInfo DiscreteColorPickerCreateMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.DiscreteColorPicker_Create))!;
     private static readonly MethodInfo MultiplayerFarmerRootsMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.Multiplayer_FarmerRoots))!;
 
 
@@ -198,13 +309,24 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
     /// <inheritdoc />
     public override bool Handle(ModuleDefinition module, ILProcessor cil, Instruction instruction)
     {
-        if (RewriteHelper.AsFieldReference(instruction) is { } field)
+        if (instruction.OpCode == CecilOpCodes.Ldsfld && instruction.Operand is FieldReference staticField)
+        {
+            if (staticField.DeclaringType.FullName == DiscreteColorPickerFullName && staticField.Name == "totalColors")
+            {
+                instruction.OpCode = CecilOpCodes.Call;
+                instruction.Operand = module.ImportReference(DiscreteColorPickerGetTotalColorsMethod);
+                this.Phrases.Add("DiscreteColorPicker.totalColors (static get)");
+                return this.MarkRewritten();
+            }
+        }
+        else if (RewriteHelper.AsFieldReference(instruction) is { } field)
         {
             bool read = instruction.OpCode == CecilOpCodes.Ldfld;
             MethodInfo? accessor = (field.DeclaringType.FullName, field.Name) switch
             {
                 (MenuWithInventoryFullName, "hoverAmount") => read ? MenuWithInventoryGetHoverAmountMethod : MenuWithInventorySetHoverAmountMethod,
                 (CraftingPageFullName, "trashCan") => read ? CraftingPageGetTrashCanMethod : CraftingPageSetTrashCanMethod,
+                (ItemGrabMenuFullName, "storageSpaceTopBorderOffset") => read ? ItemGrabMenuGetStorageSpaceTopBorderOffsetMethod : ItemGrabMenuSetStorageSpaceTopBorderOffsetMethod,
                 _ => null
             };
 
@@ -214,16 +336,35 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
                 return this.MarkRewritten();
             }
         }
+        else if (instruction.OpCode == CecilOpCodes.Newobj && instruction.Operand is MethodReference ctor)
+        {
+            if (ctor.DeclaringType.FullName == DiscreteColorPickerFullName
+                && ctor.Name == ".ctor"
+                && ctor.Parameters.Count == 4
+                && ctor.Parameters[2].ParameterType.FullName == "Microsoft.Xna.Framework.Color")
+            {
+                instruction.OpCode = CecilOpCodes.Call;
+                instruction.Operand = module.ImportReference(DiscreteColorPickerCreateMethod);
+                this.Phrases.Add("DiscreteColorPicker..ctor(int, int, Color, Item)");
+                return this.MarkRewritten();
+            }
+        }
         else if (instruction.OpCode.Code is Code.Call or Code.Callvirt && instruction.Operand is MethodReference method)
         {
-            MethodInfo? adapter = (method.DeclaringType.FullName, method.Name) switch
+            MethodInfo? adapter = (method.DeclaringType.FullName, method.Name, method.HasThis) switch
             {
-                (InventoryMenuFullName, "SetPosition") => InventoryMenuSetPositionMethod,
-                (MultiplayerFullName, "farmerRoots") => MultiplayerFarmerRootsMethod,
+                (InventoryMenuFullName, "SetPosition", true) => InventoryMenuSetPositionMethod,
+                (ItemGrabMenuFullName, "CanHaveColorPicker", true) => ItemGrabMenuCanHaveColorPickerMethod,
+                (ItemGrabMenuFullName, "RepositionSideButtons", true) => ItemGrabMenuRepositionSideButtonsMethod,
+                (ItemGrabMenuFullName, "SetupBorderNeighbors", true) => ItemGrabMenuSetupBorderNeighborsMethod,
+                (MultiplayerFullName, "farmerRoots", true) => MultiplayerFarmerRootsMethod,
+                (InventoryPageFullName, "ShouldShowJunimoNoteIcon", false) => InventoryPageShouldShowJunimoNoteIconMethod,
+                (DiscreteColorPickerFullName, "getColorFromSelection", false) => DiscreteColorPickerGetColorFromSelectionMethod,
+                (DiscreteColorPickerFullName, "getSelectionFromColor", false) => DiscreteColorPickerGetSelectionFromColorMethod,
                 _ => null
             };
 
-            if (adapter is not null && method.HasThis && !RewriteHelper.HasCallPrefix(instruction, Code.Constrained))
+            if (adapter is not null && !RewriteHelper.HasCallPrefix(instruction, Code.Constrained))
             {
                 MethodReference target = module.ImportReference(adapter);
                 if (!RewriteHelper.HasStaticAdapterSignature(method, target))

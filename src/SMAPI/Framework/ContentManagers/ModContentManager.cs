@@ -10,6 +10,9 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using SkiaSharp;
+#if SMAPI_FOR_ANDROID
+using StardewModdingAPI.AndroidRuntime.Runtime;
+#endif
 using StardewModdingAPI.Framework.Content;
 using StardewModdingAPI.Framework.Exceptions;
 using StardewModdingAPI.Framework.Extensions;
@@ -225,10 +228,18 @@ internal sealed class ModContentManager : BaseContentManager
     private IRawTextureData LoadRawImageData(FileInfo file, bool forRawData)
     {
 #if SMAPI_FOR_ANDROID
+        long fileBytes = file.Length;
+        long fileWriteTicks = file.LastWriteTimeUtc.Ticks;
+        if (AndroidDecodedTextureCache.TryGet(file.FullName, fileBytes, fileWriteTicks, clonePixels: forRawData, out int cachedWidth, out int cachedHeight, out Color[]? cachedPixels))
+            return new RawTextureData(cachedWidth, cachedHeight, cachedPixels!);
+
         // Fast single-pass native SIMD decode via SKCodec directly into XNA Color[] (RGBA8888 premultiplied),
         // eliminating intermediate SKBitmap + SKColor[] + SKPMColor[] managed copies (~66% less image-load GC).
         if (TryDecodePremultipliedDirect(file.FullName, out int directWidth, out int directHeight, out Color[]? directPixels))
+        {
+            AndroidDecodedTextureCache.Store(file.FullName, fileBytes, fileWriteTicks, directWidth, directHeight, directPixels!, callerMayMutate: forRawData);
             return new RawTextureData(directWidth, directHeight, directPixels!);
+        }
 #endif
 
         // Fallback path: standard SkiaSharp bitmap decode

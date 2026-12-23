@@ -219,7 +219,13 @@ public class ShopMenuFacade : ShopMenu, IRewriteFacade
         this.repositionTabs();
     }
 
-#else
+    /// <remarks>Maps PC 1.6.9 7-arg <see cref="ShopMenu"/> constructor onto Android's 8-arg constructor.</remarks>
+    public static ShopMenu Constructor(string shopId, Dictionary<ISalable, ItemStockInformation> itemPriceAndStock, int currency = 0, string? who = null, ShopMenu.OnPurchaseDelegate? on_purchase = null, Func<ISalable, bool>? on_sell = null, bool playOpenSound = true)
+    {
+        return new ShopMenu(shopId, itemPriceAndStock, currency, who, on_purchase, on_sell, playOpenSound, context: null);
+    }
+#endif
+
     /*********
     ** Accessors
     *********/
@@ -242,7 +248,11 @@ public class ShopMenuFacade : ShopMenu, IRewriteFacade
     /// <remarks>Changed in 1.6.0.</remarks>
     public static ShopMenu Constructor(List<ISalable> itemsForSale, int currency = 0, string? who = null, Func<ISalable, Farmer, int, bool>? on_purchase = null, Func<ISalable, bool>? on_sell = null, string? context = null)
     {
+#if SMAPI_FOR_ANDROID
+        return new ShopMenu(ShopMenuFacade.GetShopId(context), itemsForSale, currency, who, ToOnPurchaseDelegate(on_purchase), on_sell, context: context);
+#else
         return new ShopMenu(ShopMenuFacade.GetShopId(context), itemsForSale, currency, who, ToOnPurchaseDelegate(on_purchase), on_sell, playOpenSound: true);
+#endif
     }
 
     /// <remarks>Changed in 1.6.9.</remarks>
@@ -260,7 +270,11 @@ public class ShopMenuFacade : ShopMenu, IRewriteFacade
     /// <remarks>Changed in 1.6.9.</remarks>
     public static ShopMenu Constructor(string shopId, List<ISalable> itemsForSale, int currency = 0, string? who = null, Func<ISalable, Farmer, int, bool>? on_purchase = null, Func<ISalable, bool>? on_sell = null, bool playOpenSound = true)
     {
+#if SMAPI_FOR_ANDROID
+        return new ShopMenu(shopId, itemsForSale, currency, who, ToOnPurchaseDelegate(on_purchase), on_sell);
+#else
         return new ShopMenu(shopId, itemsForSale, currency, who, ToOnPurchaseDelegate(on_purchase), on_sell, playOpenSound);
+#endif
     }
 
     
@@ -293,6 +307,5 @@ public class ShopMenuFacade : ShopMenu, IRewriteFacade
             ? (item, who, countTaken, _) => onPurchase(item, who, countTaken)
             : null;
     }
-#endif
 }
 

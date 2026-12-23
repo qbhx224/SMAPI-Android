@@ -40,6 +40,9 @@ internal static class AndroidCompatRewriterPipeline
         new AndroidVisibilityCompatRule(),
         new MinigameScaleContractRule(),
         new AndroidReflectionCompatRule(),
+        new AndroidAssemblyLocationRule(),
+        new AndroidDebuggerCompatRule(),
+        new SdvLocalizeInitCompatRule(),
         new DynamicFieldGetterCompatRule(),
         new SafeStaticPlayerDelegateRule()
     ];
@@ -621,6 +624,129 @@ internal static class AndroidCompatRewriterPipeline
             }
 
             return changed;
+        }
+    }
+
+    /// <summary>
+    /// Redirects <see cref="Assembly.Location"/> getter calls to <see cref="AndroidReflectionBridge.GetAssemblyLocation"/>
+    /// so memory-loaded rewritten mod assemblies still report their original on-disk DLL path.
+    /// </summary>
+    private sealed class AndroidAssemblyLocationRule : IAndroidAssemblyRewriterRule
+    {
+        private static readonly MethodInfo GetAssemblyLocationInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetAssemblyLocation))!;
+
+        public string Name => "AssemblyLocation";
+
+        public bool Rewrite(AssemblyDefinition assembly)
+        {
+            bool changed = false;
+            ModuleDefinition module = assembly.MainModule;
+            MethodReference? importedGetLocation = null;
+
+            foreach (TypeDefinition type in module.GetTypes())
+            {
+                foreach (MethodDefinition method in type.Methods)
+                {
+                    if (!method.HasBody)
+                        continue;
+
+                    foreach (Instruction ins in method.Body.Instructions)
+                    {
+                        if (ins.OpCode.Code is not (Code.Call or Code.Callvirt) || ins.Operand is not MethodReference mr)
+                            continue;
+
+                        if (mr.Name == "get_Location"
+                            && mr.DeclaringType.FullName == "System.Reflection.Assembly"
+                            && mr.Parameters.Count == 0)
+                        {
+                            importedGetLocation ??= module.ImportReference(GetAssemblyLocationInfo);
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = importedGetLocation;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            return changed;
+        }
+    }
+
+    /// <summary>
+    /// Neutralizes accidental <see cref="System.Diagnostics.Debugger.Launch"/> calls shipped in release mod DLLs,
+    /// which throw <see cref="NotImplementedException"/> on Android .NET/Mono.
+    /// </summary>
+    private sealed class AndroidDebuggerCompatRule : IAndroidAssemblyRewriterRule
+    {
+        public string Name => "DebuggerCompat";
+
+        public bool Rewrite(AssemblyDefinition assembly)
+        {
+            bool changed = false;
+            ModuleDefinition module = assembly.MainModule;
+
+            foreach (TypeDefinition type in module.GetTypes())
+            {
+                foreach (MethodDefinition method in type.Methods)
+                {
+                    if (!method.HasBody)
+                        continue;
+
+                    foreach (Instruction ins in method.Body.Instructions)
+                    {
+                        if (ins.OpCode.Code != Code.Call || ins.Operand is not MethodReference mr)
+                            continue;
+
+                        if (mr.DeclaringType.FullName == "System.Diagnostics.Debugger"
+                            && mr.Name == "Launch"
+                            && mr.Parameters.Count == 0)
+                        {
+                            ins.OpCode = OpCodes.Ldc_I4_0;
+                            ins.Operand = null;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            return changed;
+        }
+    }
+
+    /// <summary>
+    /// Guards <c>NermNermNerm.Stardew.LocalizeFromSource.SdvLocalize.L(string)</c> when Mono eagerly executes a
+    /// <c>beforefieldinit</c> static constructor (e.g. <c>ModConfig..cctor</c> during <c>ReadConfig</c>) before
+    /// <c>ModEntry.Entry</c> reaches <c>SdvLocalize.Initialize</c>.
+    /// </summary>
+    private sealed class SdvLocalizeInitCompatRule : IAndroidAssemblyRewriterRule
+    {
+        public string Name => "SdvLocalizeCompat";
+
+        public bool Rewrite(AssemblyDefinition assembly)
+        {
+            TypeDefinition? localizeType = assembly.MainModule.GetType("NermNermNerm.Stardew.LocalizeFromSource.SdvLocalize");
+            if (localizeType is null)
+                return false;
+
+            FieldDefinition? translatorField = localizeType.Fields.FirstOrDefault(f => f.IsStatic && f.Name == "translator");
+            MethodDefinition? methodL = localizeType.Methods.FirstOrDefault(m =>
+                m.IsStatic
+                && m.Name == "L"
+                && m.Parameters.Count == 1
+                && m.Parameters[0].ParameterType.FullName == "System.String"
+                && m.ReturnType.FullName == "System.String"
+                && m.HasBody
+                && m.Body.Instructions.Count > 0);
+            if (translatorField is null || methodL is null)
+                return false;
+
+            ILProcessor il = methodL.Body.GetILProcessor();
+            Instruction first = methodL.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, translatorField));
+            il.InsertBefore(first, il.Create(OpCodes.Brtrue_S, first));
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(first, il.Create(OpCodes.Ret));
+            return true;
         }
     }
 

@@ -2218,6 +2218,9 @@ internal class SCore : IDisposable
 
         // initialize loaded non-content-pack mods
         this.Monitor.Log("Launching mods...", LogLevel.Debug);
+#if SMAPI_FOR_ANDROID
+        StardewModdingAPI.AndroidRuntime.Loading.AndroidModBootCoordinator.NotifyModsPlanned(loadedMods.Count, loadedContentPacks.Count);
+#endif
         foreach (IModMetadata metadata in loadedMods)
         {
             IMod mod =
@@ -2269,6 +2272,9 @@ internal class SCore : IDisposable
 
         // unlock mod integrations
         this.ModRegistry.AreAllModsInitialized = true;
+#if SMAPI_FOR_ANDROID
+        StardewModdingAPI.AndroidRuntime.Loading.AndroidModBootCoordinator.NotifyContentPhase();
+#endif
 
         this.Monitor.Log("Mods loaded and ready!", LogLevel.Debug);
     }

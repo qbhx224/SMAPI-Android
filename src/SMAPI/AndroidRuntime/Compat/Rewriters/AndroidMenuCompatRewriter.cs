@@ -31,6 +31,7 @@ public static class AndroidMenuCompat
     private static readonly ConditionalWeakTable<ItemGrabMenu, StrongBox<int>> StorageSpaceTopBorderOffsets = new();
     private static readonly FieldInfo? ItemGrabMenuSourceItemField = AccessTools.Field(typeof(ItemGrabMenu), "sourceItem");
     private static ClickableTextureComponent? OffscreenTrashCan;
+    private static InventoryMenu? OffscreenCraftingInventory;
 
 
     /*********
@@ -79,6 +80,27 @@ public static class AndroidMenuCompat
 
     /// <summary>No-op setter for PC <c>CraftingPage.trashCan</c>.</summary>
     public static void CraftingPage_SetTrashCan(CraftingPage? menu, ClickableTextureComponent? value)
+    {
+    }
+
+    /// <summary>Provides a safe non-null off-screen <see cref="InventoryMenu"/> for PC <c>CraftingPage.inventory</c>.</summary>
+    public static InventoryMenu CraftingPage_GetInventory(CraftingPage? menu)
+    {
+        return OffscreenCraftingInventory ??= new InventoryMenu(
+            xPosition: -10000,
+            yPosition: -10000,
+            playerInventory: false,
+            actualInventory: new List<Item>(),
+            capacity: 1,
+            rows: 1,
+            drawSlots: false,
+            showTrash: false,
+            showOrganizeButton: false
+        );
+    }
+
+    /// <summary>No-op setter for PC <c>CraftingPage.inventory</c>.</summary>
+    public static void CraftingPage_SetInventory(CraftingPage? menu, InventoryMenu? value)
     {
     }
 
@@ -287,6 +309,8 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
     private static readonly MethodInfo MenuWithInventorySetHoverAmountMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.MenuWithInventory_SetHoverAmount))!;
     private static readonly MethodInfo CraftingPageGetTrashCanMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_GetTrashCan))!;
     private static readonly MethodInfo CraftingPageSetTrashCanMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_SetTrashCan))!;
+    private static readonly MethodInfo CraftingPageGetInventoryMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_GetInventory))!;
+    private static readonly MethodInfo CraftingPageSetInventoryMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.CraftingPage_SetInventory))!;
     private static readonly MethodInfo ItemGrabMenuGetStorageSpaceTopBorderOffsetMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_GetStorageSpaceTopBorderOffset))!;
     private static readonly MethodInfo ItemGrabMenuSetStorageSpaceTopBorderOffsetMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_SetStorageSpaceTopBorderOffset))!;
     private static readonly MethodInfo ItemGrabMenuCanHaveColorPickerMethod = AccessTools.Method(typeof(AndroidMenuCompat), nameof(AndroidMenuCompat.ItemGrabMenu_CanHaveColorPicker))!;
@@ -326,6 +350,7 @@ internal sealed class AndroidMenuCompatRewriter : BaseInstructionHandler
             {
                 (MenuWithInventoryFullName, "hoverAmount") => read ? MenuWithInventoryGetHoverAmountMethod : MenuWithInventorySetHoverAmountMethod,
                 (CraftingPageFullName, "trashCan") => read ? CraftingPageGetTrashCanMethod : CraftingPageSetTrashCanMethod,
+                (CraftingPageFullName, "inventory") => read ? CraftingPageGetInventoryMethod : CraftingPageSetInventoryMethod,
                 (ItemGrabMenuFullName, "storageSpaceTopBorderOffset") => read ? ItemGrabMenuGetStorageSpaceTopBorderOffsetMethod : ItemGrabMenuSetStorageSpaceTopBorderOffsetMethod,
                 _ => null
             };

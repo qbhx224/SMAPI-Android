@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 
 namespace StardewModdingAPI.AndroidRuntime.Compat.Rewriters;
@@ -62,6 +63,32 @@ public static class AndroidReflectionBridge
 
     private static readonly ConcurrentDictionary<FallbackLookupKey, MethodInfo?> FallbackCache = new();
     private static readonly ConcurrentDictionary<(Type DeclaringType, string Name, Type FieldType, bool IsStatic), FieldInfo> FieldCache = new();
+    private static readonly ConditionalWeakTable<Assembly, string> AssemblyLocations = new();
+
+    /// <summary>Record the original on-disk path for a mod assembly loaded from rewritten bytes in memory.</summary>
+    internal static void RegisterAssemblyLocation(Assembly? assembly, string? path)
+    {
+        if (assembly is not null && !string.IsNullOrWhiteSpace(path))
+            AssemblyLocations.AddOrUpdate(assembly, path);
+    }
+
+    /// <summary>
+    /// Safe replacement for <see cref="Assembly.Location"/> that falls back to the original on-disk mod DLL path
+    /// when SMAPI loaded a rewritten assembly from memory via <see cref="Assembly.Load(byte[], byte[])"/>.
+    /// </summary>
+    public static string GetAssemblyLocation(Assembly? assembly)
+    {
+        if (assembly is null)
+            return string.Empty;
+
+        string location = assembly.Location;
+        if (!string.IsNullOrEmpty(location))
+            return location;
+
+        return AssemblyLocations.TryGetValue(assembly, out string? registered)
+            ? registered
+            : string.Empty;
+    }
 
     /// <summary>Read an instance field from rewritten mod code.</summary>
     public static T GetInstanceField<T>(object instance, Type declaringType, string fieldName)

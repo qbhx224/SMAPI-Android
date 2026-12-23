@@ -218,6 +218,9 @@ internal class AssemblyLoader : IDisposable
                 rewrittenDllBytes = outAssemblyStream.ToArray();
                 rewrittenPdbBytes = outSymbolStream.ToArray();
                 lastAssembly = Assembly.Load(rewrittenDllBytes, rewrittenPdbBytes);
+#if SMAPI_FOR_ANDROID
+                StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidReflectionBridge.RegisterAssemblyLocation(lastAssembly, assembly.File.FullName);
+#endif
             }
             else
             {
@@ -280,6 +283,7 @@ internal class AssemblyLoader : IDisposable
                 last = entry.WasChanged
                     ? Assembly.Load(entry.RewrittenDllBytes, entry.RewrittenPdbBytes.Length > 0 ? entry.RewrittenPdbBytes : null)
                     : Assembly.UnsafeLoadFrom(file.FullName);
+                StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidReflectionBridge.RegisterAssemblyLocation(last, file.FullName);
 
                 if (entry.ModWarnings != 0)
                     mod.SetWarning((ModWarning)entry.ModWarnings);

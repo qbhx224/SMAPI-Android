@@ -193,6 +193,7 @@ internal static class AndroidHostActivity
     private static Activity? cachedActivity;
     private static bool hooksResolved;
     private static MethodInfo? reportStartupProgressMethod;
+    private static MethodInfo? reportStartupMetricsMethod;
     private static MethodInfo? setLoadingInputBlockedMethod;
 
     public static Activity? Current
@@ -225,6 +226,20 @@ internal static class AndroidHostActivity
             Activity? activity = Current;
             EnsureHostHooksResolved(activity);
             reportStartupProgressMethod?.Invoke(activity, [message, severity, ready]);
+        }
+        catch
+        {
+            // optional host overlay hook
+        }
+    }
+
+    public static void ReportStartupMetrics(int phase, int completed, int total, int contentPacks, string detail)
+    {
+        try
+        {
+            Activity? activity = Current;
+            EnsureHostHooksResolved(activity);
+            reportStartupMetricsMethod?.Invoke(activity, [phase, completed, total, contentPacks, detail]);
         }
         catch
         {
@@ -272,6 +287,7 @@ internal static class AndroidHostActivity
             const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             Type hostType = activity.GetType();
             reportStartupProgressMethod = hostType.GetMethod("ReportStartupProgress", Flags, null, [typeof(string), typeof(int), typeof(bool)], null);
+            reportStartupMetricsMethod = hostType.GetMethod("ReportStartupMetrics", Flags, null, [typeof(int), typeof(int), typeof(int), typeof(int), typeof(string)], null);
             setLoadingInputBlockedMethod = hostType.GetMethod("SetLoadingInputBlocked", Flags, null, [typeof(bool)], null);
         }
         catch

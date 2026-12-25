@@ -241,6 +241,22 @@ internal static class AndroidFarmChooserLayout
         return text;
     }
 
+    static string NormalizeFarmHoverText(string? hoverText, string? fallbackName)
+    {
+        if (string.IsNullOrEmpty(hoverText))
+            return (fallbackName ?? "Farm") + "_ ";
+
+        int underscore = hoverText.IndexOf('_');
+        if (underscore >= 0)
+            return underscore == hoverText.Length - 1 ? hoverText + " " : hoverText;
+
+        int sep = hoverText.IndexOfAny(['＿', '\n', '：', ':']);
+        if (sep > 0 && sep + 1 < hoverText.Length)
+            return hoverText[..sep] + "_" + hoverText[(sep + 1)..].TrimStart();
+
+        return hoverText + "_ ";
+    }
+
     static bool Prefix_optionButtonClick(
         MobileFarmChooser __instance,
         CharacterCustomization.Source ___source,
@@ -254,15 +270,19 @@ internal static class AndroidFarmChooserLayout
         string name
     )
     {
-        // not initialize
-        if (modFarmsLookup.Count == 0)
-            return true;
-
         var menu = __instance;
         var farmTypeButtons = menu.farmTypeButtons;
         // check if you select any farm button
         var farmTypeButton = farmTypeButtons.SingleOrDefault(f => f.name == name);
         if (farmTypeButton == null)
+            return true;
+
+        // Guard vanilla & mod farm buttons whose hoverText (e.g. translated Strings/UI:Character_FarmStandard)
+        // omits ASCII '_' so vanilla MobileFarmChooser.optionButtonClick's Split('_')[1] never throws IndexOutOfRangeException.
+        farmTypeButton.hoverText = NormalizeFarmHoverText(farmTypeButton.hoverText, farmTypeButton.name);
+
+        // not initialize
+        if (modFarmsLookup.Count == 0)
             return true;
 
         int clickedIndex = farmTypeButtons.IndexOf(farmTypeButton);

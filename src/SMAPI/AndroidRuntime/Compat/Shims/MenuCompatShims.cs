@@ -105,7 +105,7 @@ public class MenuWithInventoryCompat : MenuWithInventory, IRewriteFacade
         __instance.trashCan = new ClickableTextureComponent(
             new Rectangle(__instance.xPositionOnScreen + __instance.width + 4, __instance.yPositionOnScreen + __instance.height - 192 - 32 - borderWidth - 104, 64, 104),
             Game1.mouseCursors,
-            new Rectangle(564 + Game1.player.trashCanLevel * 18, 102, 18, 26),
+            new Rectangle(564 + (Game1.player?.trashCanLevel ?? 0) * 18, 102, 18, 26),
             4f
         )
         {

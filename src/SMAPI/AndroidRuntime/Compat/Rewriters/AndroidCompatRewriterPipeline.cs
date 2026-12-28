@@ -27,11 +27,18 @@ internal interface IAndroidAssemblyRewriterRule
 /// </summary>
 internal static class AndroidCompatRewriterPipeline
 {
-    /// <summary>Rules that must run before SMAPI's built-in missing-member validation so PC→Android assembly/field renames are repaired first.</summary>
+    /// <summary>Rules that must run before SMAPI's platform assembly reference swap (must not call <c>module.ImportReference</c> on game types).</summary>
     private static readonly IAndroidAssemblyRewriterRule[] PreRewriteRules =
     [
         new AndroidAssemblyRefRepairRule(),
         new AndroidFieldAliasRule()
+    ];
+
+    /// <summary>Rules that run immediately after SMAPI's platform assembly reference swap and before missing-member validation.</summary>
+    private static readonly IAndroidAssemblyRewriterRule[] PostPlatformSwapRules =
+    [
+        new AndroidFieldTypeCompatRule(),
+        new AndroidDefaultParamCallRule()
     ];
 
     /// <summary>Rules that run after SMAPI's built-in rewriter and missing-member validation.</summary>
@@ -62,9 +69,11 @@ internal static class AndroidCompatRewriterPipeline
     /// <summary>Get a deterministic signature of all active built-in and external rules for rewrite cache keying.</summary>
     internal static string GetRulesSignature()
     {
-        List<string> names = new(PreRewriteRules.Length + PostRewriteRules.Length + 4);
+        List<string> names = new(PreRewriteRules.Length + PostPlatformSwapRules.Length + PostRewriteRules.Length + 4);
         for (int i = 0; i < PreRewriteRules.Length; i++)
             names.Add("pre:" + PreRewriteRules[i].Name);
+        for (int i = 0; i < PostPlatformSwapRules.Length; i++)
+            names.Add("swap:" + PostPlatformSwapRules[i].Name);
         for (int i = 0; i < PostRewriteRules.Length; i++)
             names.Add(PostRewriteRules[i].Name);
 
@@ -85,6 +94,24 @@ internal static class AndroidCompatRewriterPipeline
 
         bool changed = false;
         foreach (IAndroidAssemblyRewriterRule rule in PreRewriteRules)
+        {
+            if (rule.Rewrite(assembly))
+            {
+                changed = true;
+                appliedRules.Add(rule.Name);
+            }
+        }
+        return changed;
+    }
+
+    /// <summary>Apply compatibility rules after SMAPI's platform assembly swap (safe for <c>module.ImportReference</c>) and before missing-member checks.</summary>
+    internal static bool PostPlatformSwapRewrite(AssemblyDefinition assembly, List<string> appliedRules)
+    {
+        if (IsFrameworkAssembly(assembly.Name.Name))
+            return false;
+
+        bool changed = false;
+        foreach (IAndroidAssemblyRewriterRule rule in PostPlatformSwapRules)
         {
             if (rule.Rewrite(assembly))
             {
@@ -536,9 +563,13 @@ internal static class AndroidCompatRewriterPipeline
     {
         private static readonly MethodInfo GetMethodByNameInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetMethodByName))!;
         private static readonly MethodInfo GetMethodByNameAndTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetMethodByNameAndTypes))!;
+        private static readonly MethodInfo GetMethodByNameFlagsAndTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetMethodByNameFlagsAndTypes))!;
         private static readonly MethodInfo GetConstructorByTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetConstructorByTypes))!;
+        private static readonly MethodInfo GetConstructorByFlagsAndTypesInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.GetConstructorByFlagsAndTypes))!;
         private static readonly MethodInfo AccessToolsMethodInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.Method))!;
         private static readonly MethodInfo AccessToolsDeclaredMethodInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.DeclaredMethod))!;
+        private static readonly MethodInfo AccessToolsConstructorInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.Constructor))!;
+        private static readonly MethodInfo AccessToolsDeclaredConstructorInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.DeclaredConstructor))!;
 
         public string Name => "ReflectionBridge";
 
@@ -548,9 +579,13 @@ internal static class AndroidCompatRewriterPipeline
             ModuleDefinition module = assembly.MainModule;
             MethodReference? importedGetMethod = null;
             MethodReference? importedGetMethodByTypes = null;
+            MethodReference? importedGetMethodByFlags = null;
             MethodReference? importedGetCtor = null;
+            MethodReference? importedGetCtorByFlags = null;
             MethodReference? importedMethod = null;
             MethodReference? importedDeclaredMethod = null;
+            MethodReference? importedAccessCtor = null;
+            MethodReference? importedAccessDeclaredCtor = null;
 
             foreach (TypeDefinition type in module.GetTypes())
             {
@@ -591,6 +626,21 @@ internal static class AndroidCompatRewriterPipeline
                             continue;
                         }
 
+                        // Type.GetMethod(string, BindingFlags, Binder, Type[], ParameterModifier[])
+                        if (mr.Name == "GetMethod"
+                            && mr.DeclaringType.FullName == "System.Type"
+                            && mr.Parameters.Count == 5
+                            && mr.Parameters[0].ParameterType.FullName == "System.String"
+                            && mr.Parameters[1].ParameterType.FullName == "System.Reflection.BindingFlags"
+                            && mr.Parameters[3].ParameterType.FullName == "System.Type[]")
+                        {
+                            importedGetMethodByFlags ??= module.ImportReference(GetMethodByNameFlagsAndTypesInfo);
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = importedGetMethodByFlags;
+                            changed = true;
+                            continue;
+                        }
+
                         // Type.GetConstructor(Type[])
                         if (mr.Name == "GetConstructor"
                             && mr.DeclaringType.FullName == "System.Type"
@@ -600,6 +650,20 @@ internal static class AndroidCompatRewriterPipeline
                             importedGetCtor ??= module.ImportReference(GetConstructorByTypesInfo);
                             ins.OpCode = OpCodes.Call;
                             ins.Operand = importedGetCtor;
+                            changed = true;
+                            continue;
+                        }
+
+                        // Type.GetConstructor(BindingFlags, Binder, Type[], ParameterModifier[])
+                        if (mr.Name == "GetConstructor"
+                            && mr.DeclaringType.FullName == "System.Type"
+                            && mr.Parameters.Count == 4
+                            && mr.Parameters[0].ParameterType.FullName == "System.Reflection.BindingFlags"
+                            && mr.Parameters[2].ParameterType.FullName == "System.Type[]")
+                        {
+                            importedGetCtorByFlags ??= module.ImportReference(GetConstructorByFlagsAndTypesInfo);
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = importedGetCtorByFlags;
                             changed = true;
                             continue;
                         }
@@ -617,6 +681,22 @@ internal static class AndroidCompatRewriterPipeline
                             ins.Operand = mr.Name == "Method"
                                 ? (importedMethod ??= module.ImportReference(AccessToolsMethodInfo))
                                 : (importedDeclaredMethod ??= module.ImportReference(AccessToolsDeclaredMethodInfo));
+                            changed = true;
+                            continue;
+                        }
+
+                        // AccessTools.Constructor / DeclaredConstructor (3-arg overload)
+                        if (ins.OpCode == OpCodes.Call
+                            && mr.DeclaringType.FullName == "HarmonyLib.AccessTools"
+                            && mr.Name is ("Constructor" or "DeclaredConstructor")
+                            && mr.Parameters.Count == 3
+                            && mr.Parameters[0].ParameterType.FullName == "System.Type"
+                            && mr.Parameters[1].ParameterType.FullName == "System.Type[]"
+                            && mr.Parameters[2].ParameterType.FullName == "System.Boolean")
+                        {
+                            ins.Operand = mr.Name == "Constructor"
+                                ? (importedAccessCtor ??= module.ImportReference(AccessToolsConstructorInfo))
+                                : (importedAccessDeclaredCtor ??= module.ImportReference(AccessToolsDeclaredConstructorInfo));
                             changed = true;
                         }
                     }

@@ -49,8 +49,7 @@ internal sealed class AndroidMethodRedirectHandler : BaseInstructionHandler
     public override bool Handle(ModuleDefinition module, ILProcessor cil, Instruction instruction)
     {
         MethodReference? targetMethod = RewriteHelper.AsMethodReference(instruction);
-        if (targetMethod is null || instruction.OpCode.Code is not (Code.Call or Code.Callvirt)
-            || targetMethod.Name is ".ctor" or ".cctor"
+        if (targetMethod is null || instruction.OpCode.Code is not (Code.Call or Code.Callvirt or Code.Newobj)
             || (instruction.OpCode == OpCodes.Callvirt && !targetMethod.HasThis)
             || RewriteHelper.HasCallPrefix(instruction, Code.Constrained))
             return false;
@@ -65,6 +64,9 @@ internal sealed class AndroidMethodRedirectHandler : BaseInstructionHandler
                 this.Phrases.Add($"Android compat redirect: {fullName}");
                 return this.MarkRewritten();
             }
+
+            if (instruction.OpCode.Code == Code.Newobj || targetMethod.Name is ".ctor" or ".cctor")
+                return false;
 
             if (!this.methodRedirects.TryGetValue(fullName, out MethodInfo? adapter))
                 return false;

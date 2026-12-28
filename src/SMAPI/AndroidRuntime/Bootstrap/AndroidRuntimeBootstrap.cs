@@ -52,6 +52,7 @@ internal static class AndroidRuntimeBootstrap
 
         Harmony harmony = CoreHarmony!;
         PatchHarmonyOriginalMethodFallback(harmony);
+        PatchHarmonyArgumentIndexFallback(harmony);
         PatchSkipInternalFilesMigration(harmony);
         AndroidAudioGuard.Init(harmony);
         AndroidLifecycleGuard.Init(harmony);
@@ -233,6 +234,72 @@ internal static class AndroidRuntimeBootstrap
             SCore.Instance?.SMAPIMonitor.Log($"Harmony attribute signature fallback failed for {attr.declaringType.FullName}.{attr.methodName}: {ex.Message}", LogLevel.Trace);
         }
     }
+
+    private static void PatchHarmonyArgumentIndexFallback(Harmony harmony)
+    {
+        try
+        {
+            Type? extType = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchArgumentExtensions");
+            MethodInfo? target = extType?.GetMethod("GetArgumentIndex", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (target is null)
+            {
+                SCore.Instance.SMAPIMonitor.Log("HarmonyLib.PatchArgumentExtensions.GetArgumentIndex not found; skipping parameter name fallback.", LogLevel.Trace);
+                return;
+            }
+
+            harmony.Patch(target, postfix: new HarmonyMethod(typeof(AndroidRuntimeBootstrap), nameof(PostfixHarmonyGetArgumentIndex)));
+        }
+        catch (Exception ex)
+        {
+            SCore.Instance.SMAPIMonitor.Log($"Failed to patch HarmonyLib.PatchArgumentExtensions.GetArgumentIndex: {ex}", LogLevel.Warn);
+        }
+    }
+
+    private static void PostfixHarmonyGetArgumentIndex(string[]? originalParameterNames, ParameterInfo? patchParam, ref int __result)
+    {
+        if (__result >= 0 || originalParameterNames is null || patchParam is null)
+            return;
+
+        string? patchName = patchParam.Name;
+        if (string.IsNullOrEmpty(patchName) || patchName.StartsWith("__", StringComparison.Ordinal))
+            return;
+
+        Type paramType = patchParam.ParameterType.IsByRef
+            ? patchParam.ParameterType.GetElementType()!
+            : patchParam.ParameterType;
+        if (string.Equals(patchName, "button", StringComparison.Ordinal)
+            && paramType == typeof(Microsoft.Xna.Framework.Input.Buttons))
+        {
+            int idx = Array.IndexOf(originalParameterNames, "b");
+            if (idx >= 0)
+            {
+                __result = idx;
+                return;
+            }
+        }
+
+        string normalizedPatch = NormalizeParamName(patchName);
+        int matchedIndex = -1;
+        for (int i = 0; i < originalParameterNames.Length; i++)
+        {
+            string? orig = originalParameterNames[i];
+            if (string.IsNullOrEmpty(orig))
+                continue;
+
+            if (string.Equals(NormalizeParamName(orig), normalizedPatch, StringComparison.OrdinalIgnoreCase))
+            {
+                if (matchedIndex >= 0)
+                    return;
+                matchedIndex = i;
+            }
+        }
+
+        if (matchedIndex >= 0)
+            __result = matchedIndex;
+    }
+
+    private static string NormalizeParamName(string name)
+        => name.IndexOf('_') >= 0 ? name.Replace("_", string.Empty) : name;
 
     private static void PatchSkipInternalFilesMigration(Harmony harmony)
     {

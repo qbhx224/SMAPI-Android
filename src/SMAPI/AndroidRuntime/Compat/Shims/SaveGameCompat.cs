@@ -17,6 +17,12 @@ public class SaveGameCompat : SaveGame, IRewriteFacade
         Directory.CreateDirectory(Path.Combine(StardewValley.Program.GetSavesFolder(), folderName));
     }
 
+    public static bool IsNewGameSaveNameCollision(string save_name)
+        => SaveGame.IsNewGameSaveNameCollision(save_name, StardewValley.Program.GetSavesFolder());
+
+    public static System.Collections.Generic.IEnumerator<int> getLoadEnumerator(string file)
+        => SaveGame.getLoadEnumerator(file, loadEmergencySave: false, loadBackupSave: false);
+
     public static XmlSerializer serializer
     {
         get => SaveSerializer.GetSerializer(typeof(SaveGame));

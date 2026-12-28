@@ -52,6 +52,7 @@ internal static class AndroidInstructionMetadata
                 AccessTools.Method(gameBridge, nameof(Game1Facade.SetGamePadControlsImplemented), [typeof(bool)]), isStatic: true)
             .MapAndroidBaseConstructors()
             .MapType("StardewValley.Menus.ShopMenu/ShopTabClickableTextureComponent", typeof(ShopTabComponentCompat))
+            .MapType("StardewValley.Menus.ShopMenu/ShopCachedTheme", typeof(ShopCachedThemeCompat))
             .MapFacade<GameMenu, GameMenuCompat>()
             .MapFacade<LoadGameMenu, LoadGameMenuCompat>()
             .MapFacade<MenuWithInventory, MenuWithInventoryCompat>()
@@ -73,7 +74,19 @@ internal static class AndroidInstructionMetadata
             .MapType(typeof(KeyboardInput).FullName!, typeof(KeyboardInput))
             .MapType(typeof(KeyEventArgs).FullName!, typeof(KeyEventArgs))
             .MapType(typeof(KeyEventHandler).FullName!, typeof(KeyEventHandler))
+            .MapType(typeof(CharacterEventArgs).FullName!, typeof(CharacterEventArgs))
+            .MapType(typeof(CharEnteredHandler).FullName!, typeof(CharEnteredHandler))
             .MapType(typeof(InputKeyEventArgs).FullName!, typeof(InputKeyEventArgs))
+            .MapMethod(
+                "System.Void StardewValley.Menus.CollectionsPage::.ctor(System.Int32,System.Int32,System.Int32,System.Int32)",
+                typeof(DesktopMiscCompatShims),
+                nameof(DesktopMiscCompatShims.CreateCollectionsPage)
+            )
+            .MapMethod(
+                "System.Void StardewValley.Menus.SkillsPage::.ctor(System.Int32,System.Int32,System.Int32,System.Int32)",
+                typeof(DesktopMiscCompatShims),
+                nameof(DesktopMiscCompatShims.CreateSkillsPage)
+            )
             .MapType("StardewValley.Game1/BundleType", typeof(StardewValley.BundleType))
             .MapType("StardewValley.Game1/MineChestType", typeof(MineChestType))
             .MapType("StardewValley.Menus.CarpenterMenu/CarpentryAction", typeof(CarpenterMenuCompat.CarpentryAction))
@@ -121,10 +134,74 @@ internal static class AndroidInstructionMetadata
     /// <summary>Create the table-driven Android method redirect and call-transform handler.</summary>
     public static IInstructionHandler CreateMethodRedirectHandler()
     {
+        var drawWithContext = AccessTools.Method(typeof(OptionsElementCompat), nameof(OptionsElementCompat.DrawWithContext));
+        const string Draw4Args = "(Microsoft.Xna.Framework.Graphics.SpriteBatch,System.Int32,System.Int32,StardewValley.Menus.IClickableMenu)";
+
         return new AndroidMethodRedirectHandler()
+            .RedirectMethod(OptionsElementCompat.DesktopDrawSignature, drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsButton::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsCheckbox::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsDropDown::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsInputListener::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsPlusMinus::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsPlusMinusButton::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsSlider::draw{Draw4Args}", drawWithContext)
+            .RedirectMethod($"System.Void StardewValley.Menus.OptionsTextEntry::draw{Draw4Args}", drawWithContext)
             .RedirectMethod(
-                OptionsElementCompat.DesktopDrawSignature,
-                AccessTools.Method(typeof(OptionsElementCompat), nameof(OptionsElementCompat.DrawWithContext))
+                "StardewValley.Menus.ShopMenu/ShopCachedTheme StardewValley.Menus.ShopMenu::get_VisualTheme()",
+                AccessTools.Method(typeof(ShopMenuCompat), nameof(ShopMenuCompat.GetVisualTheme))
+            )
+            .RedirectMethod(
+                $"{typeof(ShopCachedThemeCompat).FullName} StardewValley.Menus.ShopMenu::get_VisualTheme()",
+                AccessTools.Method(typeof(ShopMenuCompat), nameof(ShopMenuCompat.GetVisualTheme))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Menus.ShopMenu::SetVisualTheme(StardewValley.GameData.Shops.ShopThemeData)",
+                AccessTools.Method(typeof(ShopMenuCompat), nameof(ShopMenuCompat.SetVisualTheme))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Menus.ShopMenu::updatePosition()",
+                AccessTools.Method(typeof(ShopMenuCompat), nameof(ShopMenuCompat.UpdatePosition))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Menus.ShopMenu::updateSaleButtonNeighbors()",
+                AccessTools.Method(typeof(ShopMenuCompat), nameof(ShopMenuCompat.UpdateSaleButtonNeighbors))
+            )
+            .RedirectMethod(
+                "System.Collections.Generic.List`1<System.String> StardewValley.Menus.CraftingPage::GetRecipesToDisplay()",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.GetRecipesToDisplay))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Objects.Trinkets.Trinket::OnDamageMonster(StardewValley.Farmer,StardewValley.Monsters.Monster,System.Int32,System.Boolean,System.Boolean)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.TrinketOnDamageMonster))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Objects.Trinkets.TrinketEffect::OnDamageMonster(StardewValley.Farmer,StardewValley.Monsters.Monster,System.Int32,System.Boolean,System.Boolean)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.TrinketEffectOnDamageMonster))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.Objects.Trinkets.FairyBoxTrinketEffect::OnDamageMonster(StardewValley.Farmer,StardewValley.Monsters.Monster,System.Int32,System.Boolean,System.Boolean)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.FairyBoxOnDamageMonster))
+            )
+            .RedirectMethod(
+                "System.Single StardewValley.Menus.ProfileItem::HandleLayout(System.Single,Microsoft.Xna.Framework.Rectangle,System.Int32)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.ProfileItemHandleLayout))
+            )
+            .RedirectMethod(
+                "System.Single StardewValley.Menus.PI_ItemList::HandleLayout(System.Single,Microsoft.Xna.Framework.Rectangle,System.Int32)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.PiItemListHandleLayout))
+            )
+            .RedirectMethod(
+                "System.Int32 StardewValley.Menus.ShippingMenu::getCategoryIndexForObject(StardewValley.Item)",
+                AccessTools.Method(typeof(DesktopMiscCompatShims), nameof(DesktopMiscCompatShims.ShippingMenuGetCategoryIndex))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.KeyboardInput::add_CharEntered(StardewValley.CharEnteredHandler)",
+                AccessTools.Method(typeof(PlatformApiShims), nameof(PlatformApiShims.IgnoreCharEnteredEvent))
+            )
+            .RedirectMethod(
+                "System.Void StardewValley.KeyboardInput::remove_CharEntered(StardewValley.CharEnteredHandler)",
+                AccessTools.Method(typeof(PlatformApiShims), nameof(PlatformApiShims.IgnoreCharEnteredEvent))
             )
             .RedirectMethod(AndroidAudioCompat.AudioEngineGetCategoryIndexSig, AndroidAudioCompat.GetCategoryIndexMethod)
             .RedirectMethod(AndroidAudioCompat.SoundBankAddCueSig, AndroidAudioCompat.AddCueMethod)
@@ -155,6 +232,7 @@ internal static class AndroidInstructionMetadata
                 LetterViewerMenuCompat.OnPageChangeNoOpMethod
             )
             .TransformCallsOnType("Force.DeepCloner.DeepClonerExtensions", PlatformApiShims.TryRewriteDeepCloner)
+            .TransformCallsOnType("Netcode.NetVersion", DesktopMiscCompatShims.TryRewriteNetVersionCtor)
             .TransformCallsOnType(typeof(GameWindow).FullName!, PlatformApiShims.TryRewriteGameWindow)
             .TransformCallsOnType(typeof(Texture2D).FullName!, Texture2DCompat.TryRewriteCall);
     }

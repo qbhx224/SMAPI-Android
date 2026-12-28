@@ -88,8 +88,7 @@ public static class Texture2DCompat
 
     public static void ReadColorDataRange(this Texture2D texture, Color[] data, int startIndex, int elementCount)
     {
-        int logicalCount = checked(texture.Width * texture.Height);
-        if ((texture.ActualWidth == texture.Width && texture.ActualHeight == texture.Height) || elementCount != logicalCount)
+        if (texture.ActualWidth == texture.Width && texture.ActualHeight == texture.Height)
         {
             texture.GetData(data, startIndex, elementCount);
             return;
@@ -99,18 +98,43 @@ public static class Texture2DCompat
         if (startIndex < 0 || elementCount < 0 || startIndex > data.Length - elementCount)
             throw new ArgumentException($"Invalid destination pixel range: startIndex={startIndex}, elementCount={elementCount}, dataLength={data.Length}.");
 
+        if (elementCount == 0)
+            return;
+
+        int logicalCount = checked(texture.Width * texture.Height);
+        if (elementCount > logicalCount)
+        {
+            texture.GetData(data, startIndex, elementCount);
+            return;
+        }
+
         int actualCount = checked(texture.ActualWidth * texture.ActualHeight);
         Color[] scratch = PixelPool.Rent(actualCount);
         try
         {
             texture.GetData(scratch, 0, actualCount);
-            CopyRows<Color>(
-                source: scratch.AsSpan(0, actualCount),
-                destination: data.AsSpan(startIndex, elementCount),
-                srcStride: texture.ActualWidth,
-                dstWidth: texture.Width,
-                dstHeight: texture.Height
-            );
+            if (elementCount == logicalCount)
+            {
+                CopyRows<Color>(
+                    source: scratch.AsSpan(0, actualCount),
+                    destination: data.AsSpan(startIndex, elementCount),
+                    srcStride: texture.ActualWidth,
+                    dstWidth: texture.Width,
+                    dstHeight: texture.Height
+                );
+            }
+            else
+            {
+                int remaining = elementCount;
+                int dstOffset = startIndex;
+                for (int y = 0; y < texture.Height && remaining > 0; y++)
+                {
+                    int take = Math.Min(texture.Width, remaining);
+                    scratch.AsSpan(y * texture.ActualWidth, take).CopyTo(data.AsSpan(dstOffset, take));
+                    dstOffset += take;
+                    remaining -= take;
+                }
+            }
         }
         finally
         {

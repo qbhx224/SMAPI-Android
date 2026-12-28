@@ -162,6 +162,48 @@ public static class AndroidReflectionBridge
             ?? ResolveCompatibleFallback(type, name, types, generics: null, declaredOnly: false);
     }
 
+    /// <summary>Safe replacement for <see cref="Type.GetMethod(string, BindingFlags, Binder, Type[], ParameterModifier[])"/>.</summary>
+    public static MethodInfo? GetMethodByNameFlagsAndTypes(Type? type, string name, BindingFlags bindingAttr, Binder? binder, Type[]? types, ParameterModifier[]? modifiers)
+    {
+        if (type is null)
+            return null;
+        if (types is null)
+            return type.GetMethod(name, bindingAttr, binder, types!, modifiers);
+
+        return type.GetMethod(name, bindingAttr, binder, types, modifiers)
+            ?? ResolveCompatibleFallback(type, name, types, generics: null, declaredOnly: (bindingAttr & BindingFlags.DeclaredOnly) != 0);
+    }
+
+    /// <summary>Safe replacement for <see cref="Type.GetConstructor(BindingFlags, Binder, Type[], ParameterModifier[])"/>.</summary>
+    public static ConstructorInfo? GetConstructorByFlagsAndTypes(Type? type, BindingFlags bindingAttr, Binder? binder, Type[]? types, ParameterModifier[]? modifiers)
+    {
+        if (type is null)
+            return null;
+        if (types is null)
+            return type.GetConstructor(bindingAttr, binder, types!, modifiers);
+
+        return type.GetConstructor(bindingAttr, binder, types, modifiers)
+            ?? ResolveCompatibleConstructor(type, types);
+    }
+
+    /// <summary>Safe replacement for <see cref="AccessTools.Constructor(Type, Type[], bool)"/>.</summary>
+    public static ConstructorInfo? Constructor(Type? type, Type[]? parameters = null, bool searchForStatic = false)
+    {
+        ConstructorInfo? exact = AccessTools.Constructor(type, parameters, searchForStatic);
+        if (exact is not null || searchForStatic || type is null || parameters is null)
+            return exact;
+        return ResolveCompatibleConstructor(type, parameters);
+    }
+
+    /// <summary>Safe replacement for <see cref="AccessTools.DeclaredConstructor(Type, Type[], bool)"/>.</summary>
+    public static ConstructorInfo? DeclaredConstructor(Type? type, Type[]? parameters = null, bool searchForStatic = false)
+    {
+        ConstructorInfo? exact = AccessTools.DeclaredConstructor(type, parameters, searchForStatic);
+        if (exact is not null || searchForStatic || type is null || parameters is null)
+            return exact;
+        return ResolveCompatibleConstructor(type, parameters);
+    }
+
     /// <summary>
     /// Safe replacement for <see cref="Type.GetConstructor(Type[])"/> that falls back to a unique Android game
     /// constructor whose leading parameters match <paramref name="types"/> (e.g., <c>CollectionsPage(int,int,int,int,float,float,int)</c>).
@@ -173,10 +215,12 @@ public static class AndroidReflectionBridge
         if (types is null)
             return type.GetConstructor(types!);
 
-        ConstructorInfo? exact = type.GetConstructor(types);
-        if (exact is not null)
-            return exact;
+        return type.GetConstructor(types)
+            ?? ResolveCompatibleConstructor(type, types);
+    }
 
+    private static ConstructorInfo? ResolveCompatibleConstructor(Type type, Type[] types)
+    {
         string? asmName = type.Assembly.GetName().Name;
         if (asmName is not ("StardewValley" or "Stardew Valley"))
             return null;

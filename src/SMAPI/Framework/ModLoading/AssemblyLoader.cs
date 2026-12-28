@@ -160,12 +160,11 @@ internal class AssemblyLoader : IDisposable
 #if SMAPI_FOR_ANDROID
             List<string> compatRules = [];
             bool preCompatChanged = StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidCompatRewriterPipeline.PreRewrite(assembly.Definition, compatRules);
-#endif
-
+            bool changed = this.RewriteAssembly(mod, assembly.Definition, loggedMessages, logPrefix: "      ", compatRules: compatRules);
+            changed |= preCompatChanged;
+#else
             // rewrite assembly
             bool changed = this.RewriteAssembly(mod, assembly.Definition, loggedMessages, logPrefix: "      ");
-#if SMAPI_FOR_ANDROID
-            changed |= preCompatChanged;
 #endif
 
             // detect broken assembly reference
@@ -516,7 +515,7 @@ internal class AssemblyLoader : IDisposable
     /// <param name="logPrefix">A string to prefix to log messages.</param>
     /// <returns>Returns whether the assembly was modified.</returns>
     /// <exception cref="IncompatibleInstructionException">An incompatible CIL instruction was found while rewriting the assembly.</exception>
-    private bool RewriteAssembly(IModMetadata mod, AssemblyDefinition assembly, HashSet<string> loggedMessages, string logPrefix)
+    private bool RewriteAssembly(IModMetadata mod, AssemblyDefinition assembly, HashSet<string> loggedMessages, string logPrefix, List<string>? compatRules = null)
     {
         ModuleDefinition module = assembly.MainModule;
         string filename = $"{assembly.Name.Name}.dll";
@@ -560,6 +559,12 @@ internal class AssemblyLoader : IDisposable
                 }
             }
         }
+
+#if SMAPI_FOR_ANDROID
+        if (this.RewriteMods && compatRules is not null
+            && StardewModdingAPI.AndroidRuntime.Compat.Rewriters.AndroidCompatRewriterPipeline.PostPlatformSwapRewrite(assembly, compatRules))
+            platformChanged = true;
+#endif
 
         // reset instruction handlers
         IInstructionHandler[] handlers = this.InstructionHandlers;

@@ -8,10 +8,16 @@ using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
 using StardewModdingAPI.Framework.ModLoading.Framework;
 using StardewModdingAPI.Framework.ModLoading.Rewriters;
 using StardewValley;
+using StardewValley.GameData.Shops;
 using StardewValley.Menus;
+using StardewValley.Monsters;
+using StardewValley.Objects.Trinkets;
+using Netcode;
 
 namespace StardewModdingAPI.AndroidRuntime.Compat.Shims;
 
@@ -170,7 +176,7 @@ public class MenuWithInventoryCompat : MenuWithInventory, IRewriteFacade
 }
 
 /// <summary>Bridges desktop <see cref="IClickableMenu.drawToolTip"/> overload including <c>additionalCraftMaterials</c>.</summary>
-internal class ClickableMenuCompat : IClickableMenu, IRewriteFacade
+public class ClickableMenuCompat : IClickableMenu, IRewriteFacade
 {
     public static void drawToolTip(
         SpriteBatch b,
@@ -276,6 +282,17 @@ public class InventoryPageCompat : InventoryPage, IRewriteFacade
         get => HoveredItemField?.GetValue(this) as Item;
         set => HoveredItemField?.SetValue(this, value);
     }
+
+    public bool checkHeldItem(Func<Item, bool> f) => f(Game1.player.CursorSlotItem);
+
+    public Item? takeHeldItem()
+    {
+        Item? item = Game1.player.CursorSlotItem;
+        Game1.player.CursorSlotItem = null;
+        return item;
+    }
+
+    public void setHeldItem(Item? item) => Game1.player.CursorSlotItem = item;
 }
 
 /// <summary>Exposes non-public <c>Toolbar.hoverItem</c> for desktop mods.</summary>
@@ -393,7 +410,7 @@ public static class OptionsElementCompat
     private static readonly ConcurrentDictionary<Type, MethodInfo?> OverrideCache = new();
 
     [ThreadStatic]
-    private static int drawDepth;
+    private static HashSet<OptionsElement>? activeDrawElements;
 
     public static void DrawWithContext(this OptionsElement element, SpriteBatch b, int slotX, int slotY, IClickableMenu? context = null)
     {
@@ -409,22 +426,175 @@ public static class OptionsElementCompat
             static t => t.GetMethod("draw", BindingFlags.Public | BindingFlags.Instance, null, DesktopDrawParams, null)
         );
 
-        if (overrideMethod is not null && drawDepth == 0)
+        if (overrideMethod is not null)
         {
-            drawDepth++;
-            try
+            HashSet<OptionsElement> active = activeDrawElements ??= new HashSet<OptionsElement>(ReferenceEqualityComparer.Instance);
+            if (active.Add(element))
             {
-                overrideMethod.Invoke(element, [b, slotX, slotY, context]);
-                return;
-            }
-            finally
-            {
-                drawDepth--;
+                try
+                {
+                    overrideMethod.Invoke(element, [b, slotX, slotY, context]);
+                    return;
+                }
+                finally
+                {
+                    active.Remove(element);
+                }
             }
         }
 
         element.draw(b, slotX, slotY);
     }
+}
+
+/// <summary>Desktop 1.6 <c>ShopMenu.ShopCachedTheme</c> compatibility data holder.</summary>
+public class ShopCachedThemeCompat
+{
+    public ShopThemeData? ThemeData { get; }
+    public Texture2D WindowBorderTexture { get; }
+    public Rectangle WindowBorderSourceRect { get; }
+    public Texture2D ItemRowBackgroundTexture { get; }
+    public Rectangle ItemRowBackgroundSourceRect { get; }
+    public Color ItemRowBackgroundHoverColor { get; }
+    public Texture2D ItemIconBackgroundTexture { get; }
+    public Rectangle ItemIconBackgroundSourceRect { get; }
+    public Texture2D ScrollUpTexture { get; }
+    public Rectangle ScrollUpSourceRect { get; }
+    public Texture2D ScrollDownTexture { get; }
+    public Rectangle ScrollDownSourceRect { get; }
+    public Texture2D ScrollBarFrontTexture { get; }
+    public Rectangle ScrollBarFrontSourceRect { get; }
+    public Texture2D ScrollBarBackTexture { get; }
+    public Rectangle ScrollBarBackSourceRect { get; }
+    public Texture2D PortraitBackgroundTexture { get; }
+    public Rectangle PortraitBackgroundSourceRect { get; }
+    public Texture2D DialogueBackgroundTexture { get; }
+    public Rectangle DialogueBackgroundSourceRect { get; }
+    public Color? DialogueColor { get; }
+    public Color? DialogueShadowColor { get; }
+    public Color? ItemRowTextColor { get; }
+
+    public ShopCachedThemeCompat(ShopThemeData? data = null)
+    {
+        this.ThemeData = data;
+        this.WindowBorderTexture = Game1.mouseCursors;
+        this.WindowBorderSourceRect = new Rectangle(384, 373, 18, 18);
+        this.ItemRowBackgroundTexture = Game1.mouseCursors;
+        this.ItemRowBackgroundSourceRect = new Rectangle(384, 396, 15, 15);
+        this.ItemRowBackgroundHoverColor = Color.Wheat;
+        this.ItemIconBackgroundTexture = Game1.mouseCursors;
+        this.ItemIconBackgroundSourceRect = new Rectangle(296, 363, 18, 18);
+        this.ScrollUpTexture = Game1.mouseCursors;
+        this.ScrollUpSourceRect = new Rectangle(421, 459, 11, 12);
+        this.ScrollDownTexture = Game1.mouseCursors;
+        this.ScrollDownSourceRect = new Rectangle(421, 472, 11, 12);
+        this.ScrollBarFrontTexture = Game1.mouseCursors;
+        this.ScrollBarFrontSourceRect = new Rectangle(435, 463, 6, 10);
+        this.ScrollBarBackTexture = Game1.mouseCursors;
+        this.ScrollBarBackSourceRect = new Rectangle(403, 383, 6, 6);
+        this.PortraitBackgroundTexture = Game1.mouseCursors;
+        this.PortraitBackgroundSourceRect = new Rectangle(603, 414, 74, 74);
+        this.DialogueBackgroundTexture = Game1.menuTexture;
+        this.DialogueBackgroundSourceRect = new Rectangle(0, 256, 60, 60);
+    }
+}
+
+/// <summary>Desktop 1.6 <see cref="ShopMenu"/> theme, tab-preset, and constructor shims.</summary>
+public static class ShopMenuCompat
+{
+    private static readonly ConditionalWeakTable<ShopMenu, ShopCachedThemeCompat> Themes = new();
+
+    public static ShopCachedThemeCompat GetVisualTheme(ShopMenu menu)
+        => Themes.GetValue(menu, static _ => new ShopCachedThemeCompat());
+
+    public static void SetVisualTheme(ShopMenu menu, ShopThemeData? theme)
+        => Themes.AddOrUpdate(menu, new ShopCachedThemeCompat(theme));
+
+    public static void UpdatePosition(ShopMenu menu) { }
+    public static void UpdateSaleButtonNeighbors(ShopMenu menu) { }
+}
+
+/// <summary>Desktop 1.6 shims for CraftingPage, Trinkets, ProfileItem, ShippingMenu, and NetVersion.</summary>
+public static class DesktopMiscCompatShims
+{
+    private static readonly FieldInfo? CraftingPagesField = typeof(CraftingPage).GetField("pagesOfCraftingRecipes", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CookingField = typeof(CraftingPage).GetField("cooking", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    public static List<string> GetRecipesToDisplay(CraftingPage page)
+    {
+        bool cooking = CookingField?.GetValue(page) is true;
+        List<string> list = new();
+        if (cooking)
+        {
+            foreach (string key in Game1.player.cookingRecipes.Keys)
+                list.Add(key);
+        }
+        else
+        {
+            foreach (string key in Game1.player.craftingRecipes.Keys)
+                list.Add(key);
+        }
+        return list;
+    }
+
+    public static void TrinketOnDamageMonster(Trinket trinket, Farmer farmer, Monster monster, int damageAmount, bool isBomb, bool isCriticalHit)
+        => trinket.OnDamageMonster(farmer, monster, damageAmount);
+
+    public static void TrinketEffectOnDamageMonster(TrinketEffect effect, Farmer farmer, Monster monster, int damageAmount, bool isBomb, bool isCriticalHit)
+        => effect.OnDamageMonster(farmer, monster, damageAmount);
+
+    public static void FairyBoxOnDamageMonster(FairyBoxTrinketEffect effect, Farmer farmer, Monster monster, int damageAmount, bool isBomb, bool isCriticalHit)
+        => effect.OnDamageMonster(farmer, monster, damageAmount);
+
+    public static float ProfileItemHandleLayout(ProfileItem item, float drawY, Rectangle contentRectangle, int availableWidth)
+        => item.HandleLayout(drawY, contentRectangle);
+
+    public static float PiItemListHandleLayout(PI_ItemList item, float drawY, Rectangle contentRectangle, int availableWidth)
+        => item.HandleLayout(drawY, contentRectangle);
+
+    public static int ShippingMenuGetCategoryIndex(ShippingMenu menu, Item? item)
+        => item is StardewValley.Object obj ? menu.getCategoryIndexForObject(obj) : 4;
+
+    private static readonly MethodInfo InitNetVersionMethod = typeof(DesktopMiscCompatShims).GetMethod(nameof(InitNetVersion))!;
+    private static readonly MethodInfo CloneNetVersionMethod = typeof(DesktopMiscCompatShims).GetMethod(nameof(CloneNetVersion))!;
+
+    public static void InitNetVersion(ref NetVersion self, NetVersion other)
+    {
+        self = new NetVersion();
+        self.Set(other);
+    }
+
+    public static NetVersion CloneNetVersion(NetVersion other)
+    {
+        NetVersion copy = new();
+        copy.Set(other);
+        return copy;
+    }
+
+    internal static bool TryRewriteNetVersionCtor(MethodReference method, ModuleDefinition module, ILProcessor cil, Instruction instruction)
+    {
+        if (method.FullName != "System.Void Netcode.NetVersion::.ctor(Netcode.NetVersion)")
+            return false;
+
+        if (instruction.OpCode == OpCodes.Call)
+        {
+            instruction.Operand = module.ImportReference(InitNetVersionMethod);
+            return true;
+        }
+        if (instruction.OpCode == OpCodes.Newobj)
+        {
+            instruction.OpCode = OpCodes.Call;
+            instruction.Operand = module.ImportReference(CloneNetVersionMethod);
+            return true;
+        }
+        return false;
+    }
+
+    public static CollectionsPage CreateCollectionsPage(int x, int y, int width, int height)
+        => new(x, y, width, height, 1f, 1f, 0);
+
+    public static SkillsPage CreateSkillsPage(int x, int y, int width, int height)
+        => new(x, y, width, height, 1f, 1f);
 }
 
 /// <summary>Emulates desktop <c>LetterViewerMenu.OnPageChange()</c> hook on Android.</summary>

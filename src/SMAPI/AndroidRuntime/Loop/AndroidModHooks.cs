@@ -20,9 +20,19 @@ internal static class AndroidModHooks
 
     private static readonly ConcurrentQueue<MainThreadWorkItem> MainThreadQueue = new();
     private static readonly List<Task> ActiveBackgroundTasks = [];
+    private static readonly Dictionary<string, int> ActiveBackgroundTaskIds = new(StringComparer.Ordinal);
     private static readonly object BackgroundLock = new();
     private static int activeBackgroundCount;
     private static volatile bool loopInitialized;
+
+    internal static bool HasActiveBackgroundTask(string taskId)
+    {
+        if (string.IsNullOrEmpty(taskId))
+            return false;
+
+        lock (BackgroundLock)
+            return ActiveBackgroundTaskIds.TryGetValue(taskId, out int count) && count > 0;
+    }
 
     internal static double TaskBudgetMs { get; set; } = 8.0;
 
@@ -73,11 +83,25 @@ internal static class AndroidModHooks
             {
                 Monitor.Log($"Android background hook task '{taskId}' failed:\n{ex.GetLogSummary()}", LogLevel.Error);
             }
+            finally
+            {
+                lock (BackgroundLock)
+                {
+                    if (ActiveBackgroundTaskIds.TryGetValue(taskId, out int count))
+                    {
+                        if (count <= 1)
+                            ActiveBackgroundTaskIds.Remove(taskId);
+                        else
+                            ActiveBackgroundTaskIds[taskId] = count - 1;
+                    }
+                }
+            }
         });
 
         lock (BackgroundLock)
         {
             ActiveBackgroundTasks.Add(runner);
+            ActiveBackgroundTaskIds[taskId] = ActiveBackgroundTaskIds.TryGetValue(taskId, out int existing) ? existing + 1 : 1;
             Volatile.Write(ref activeBackgroundCount, ActiveBackgroundTasks.Count);
         }
 

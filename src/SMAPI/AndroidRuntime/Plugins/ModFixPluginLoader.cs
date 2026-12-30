@@ -77,7 +77,7 @@ internal static class ModFixPluginLoader
         monitor.Log($"Mod fix plugins loaded: {loaded}, failed/skipped: {failed}");
     }
 
-    private static List<string> DiscoverPluginDlls(string root)
+    internal static List<string> DiscoverPluginDlls(string root)
     {
         var results = new List<string>();
         var pending = new Stack<string>();

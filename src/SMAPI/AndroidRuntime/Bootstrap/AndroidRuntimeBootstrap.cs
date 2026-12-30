@@ -43,10 +43,12 @@ internal static class AndroidRuntimeBootstrap
 
     internal static void BeforeCoreRun()
     {
-        new AndroidSaveArchiveService().StartBackgroundBackup();
-
         ModFixPluginHost pluginHost = ModFixPluginHost.Initialize();
         ModFixPluginLoader.LoadPlugins(pluginHost);
+
+        // Start background daily backup after plugins initialize so SmartSaveBackup can recover
+        // interrupted morning holds before saves are archived.
+        new AndroidSaveArchiveService().StartBackgroundBackup();
 
         ApplyAllAnnotatedPatches();
 
@@ -97,6 +99,27 @@ internal static class AndroidRuntimeBootstrap
     {
         __result = false;
         return false;
+    }
+
+    [HarmonyPatch(typeof(SaveGame), nameof(SaveGame.Save), [typeof(bool), typeof(bool)])]
+    [HarmonyPrefix]
+    private static void RecoverStaleSaveInProgress(bool wholeBackup, bool emergencyBackup)
+    {
+        if (wholeBackup || emergencyBackup || !SaveGame.saveInProgress)
+            return;
+
+        // If an earlier OnPause emergencyBackup() left SaveGame.saveInProgress stuck true while no
+        // background 'Save' task is actually running, SaveGame.Save() would yield break immediately
+        // and leave SaveGameMenu spinning forever at 60 FPS waiting for loader.Current >= 100.
+        if (!Loop.AndroidModHooks.HasActiveBackgroundTask("Save"))
+        {
+            SaveGame.saveInProgress = false;
+            SaveGame.IsProcessing = false;
+            SCore.Instance?.SMAPIMonitor.Log(
+                "Reset stale SaveGame.saveInProgress flag before end-of-day save (no active background Save task).",
+                LogLevel.Warn
+            );
+        }
     }
 
     [HarmonyPatch(typeof(LocalizedContentManager), nameof(LocalizedContentManager.CurrentLanguageCode), MethodType.Setter)]

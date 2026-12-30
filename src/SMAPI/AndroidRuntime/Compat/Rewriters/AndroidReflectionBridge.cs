@@ -121,6 +121,38 @@ public static class AndroidReflectionBridge
         };
     }
 
+    /// <summary>
+    /// Create a reflection-backed instance field setter delegate without emitting a <see cref="System.Reflection.Emit.DynamicMethod"/>.
+    /// Avoids Mono (.NET 9 Android) <see cref="FieldAccessException"/> on private game/MonoGame fields.
+    /// </summary>
+    public static Action<TObject, TValue> CreateFieldSetter<TObject, TValue>(FieldInfo fieldInfo)
+    {
+        ArgumentNullException.ThrowIfNull(fieldInfo);
+        return (obj, value) => fieldInfo.SetValue(obj, value);
+    }
+
+    /// <summary>
+    /// Create a reflection-backed static field getter delegate without emitting a <see cref="System.Reflection.Emit.DynamicMethod"/>.
+    /// </summary>
+    public static Func<TValue> CreateStaticFieldGetter<TValue>(FieldInfo fieldInfo)
+    {
+        ArgumentNullException.ThrowIfNull(fieldInfo);
+        return () =>
+        {
+            object? value = fieldInfo.GetValue(null);
+            return value is null ? default! : (TValue)value;
+        };
+    }
+
+    /// <summary>
+    /// Create a reflection-backed static field setter delegate without emitting a <see cref="System.Reflection.Emit.DynamicMethod"/>.
+    /// </summary>
+    public static Action<TValue> CreateStaticFieldSetter<TValue>(FieldInfo fieldInfo)
+    {
+        ArgumentNullException.ThrowIfNull(fieldInfo);
+        return value => fieldInfo.SetValue(null, value);
+    }
+
     private static FieldInfo GetField<T>(Type declaringType, string fieldName, bool isStatic)
         => FieldCache.GetOrAdd((declaringType, fieldName, typeof(T), isStatic), static key =>
         {

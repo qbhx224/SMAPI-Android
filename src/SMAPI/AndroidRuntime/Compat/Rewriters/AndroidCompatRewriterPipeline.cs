@@ -104,34 +104,15 @@ internal static class AndroidCompatRewriterPipeline
         return changed;
     }
 
-    /// <summary>Apply compatibility rules after SMAPI's platform assembly swap (safe for <c>module.ImportReference</c>) and before missing-member checks.</summary>
+    /// <summary>Apply compatibility rules and plugin-registered global rewriters after SMAPI's platform assembly swap (safe for <c>module.ImportReference</c>) and before missing-member checks.</summary>
     internal static bool PostPlatformSwapRewrite(AssemblyDefinition assembly, List<string> appliedRules)
-    {
-        if (IsFrameworkAssembly(assembly.Name.Name))
-            return false;
-
-        bool changed = false;
-        foreach (IAndroidAssemblyRewriterRule rule in PostPlatformSwapRules)
-        {
-            if (rule.Rewrite(assembly))
-            {
-                changed = true;
-                appliedRules.Add(rule.Name);
-            }
-        }
-        return changed;
-    }
-
-    /// <summary>Apply post-validation compatibility rules and plugin-registered external rules to a mod assembly.</summary>
-    internal static bool PostRewrite(AssemblyDefinition assembly, List<string> appliedRules)
     {
         string asmName = assembly.Name.Name;
         if (IsFrameworkAssembly(asmName))
             return false;
 
         bool changed = false;
-
-        foreach (IAndroidAssemblyRewriterRule rule in PostRewriteRules)
+        foreach (IAndroidAssemblyRewriterRule rule in PostPlatformSwapRules)
         {
             if (rule.Rewrite(assembly))
             {
@@ -163,6 +144,27 @@ internal static class AndroidCompatRewriterPipeline
                         LogLevel.Error
                     );
                 }
+            }
+        }
+
+        return changed;
+    }
+
+    /// <summary>Apply post-validation compatibility rules to a mod assembly.</summary>
+    internal static bool PostRewrite(AssemblyDefinition assembly, List<string> appliedRules)
+    {
+        string asmName = assembly.Name.Name;
+        if (IsFrameworkAssembly(asmName))
+            return false;
+
+        bool changed = false;
+
+        foreach (IAndroidAssemblyRewriterRule rule in PostRewriteRules)
+        {
+            if (rule.Rewrite(assembly))
+            {
+                changed = true;
+                appliedRules.Add(rule.Name);
             }
         }
 
@@ -831,13 +833,17 @@ internal static class AndroidCompatRewriterPipeline
     }
 
     /// <summary>
-    /// Replaces open-generic <c>MakeFieldGetter&lt;TObject, TValue&gt;(..., FieldInfo)</c> helpers that emit
-    /// <see cref="System.Reflection.Emit.DynamicMethod"/> field accessors (such as StardewUI's <c>GraphicsState.MakeFieldGetter</c>
-    /// reading private <c>SpriteBatch._blendState</c> fields) with <see cref="AndroidReflectionBridge.CreateFieldGetter{TObject, TValue}"/>.
+    /// Replaces open-generic helpers that emit <see cref="System.Reflection.Emit.DynamicMethod"/> field accessors
+    /// (such as StardewUI's <c>GraphicsState.MakeFieldGetter</c> or Shockah.Kokoro's <c>ReflectionExt.EmitInstanceGetter</c>)
+    /// with reflection-backed delegates from <see cref="AndroidReflectionBridge"/> so Mono (.NET 9 Android) never throws
+    /// <see cref="FieldAccessException"/> on private game/MonoGame fields.
     /// </summary>
     private sealed class DynamicFieldGetterCompatRule : IAndroidAssemblyRewriterRule
     {
         private static readonly MethodInfo CreateFieldGetterInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.CreateFieldGetter))!;
+        private static readonly MethodInfo CreateFieldSetterInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.CreateFieldSetter))!;
+        private static readonly MethodInfo CreateStaticFieldGetterInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.CreateStaticFieldGetter))!;
+        private static readonly MethodInfo CreateStaticFieldSetterInfo = typeof(AndroidReflectionBridge).GetMethod(nameof(AndroidReflectionBridge.CreateStaticFieldSetter))!;
 
         public string Name => "DynamicFieldGetter";
 
@@ -845,21 +851,16 @@ internal static class AndroidCompatRewriterPipeline
         {
             bool changed = false;
             ModuleDefinition module = assembly.MainModule;
-            MethodReference? importedBridge = null;
+            MethodReference? importedGetter = null;
+            MethodReference? importedSetter = null;
+            MethodReference? importedStaticGetter = null;
+            MethodReference? importedStaticSetter = null;
 
             foreach (TypeDefinition type in module.GetTypes())
             {
                 foreach (MethodDefinition method in type.Methods)
                 {
-                    if (!method.IsStatic || !method.HasBody)
-                        continue;
-                    if (method.Name != "MakeFieldGetter" || !method.HasGenericParameters || method.GenericParameters.Count != 2)
-                        continue;
-                    if (method.ReturnType is not GenericInstanceType retGeneric
-                        || retGeneric.ElementType.FullName != "System.Func`2"
-                        || retGeneric.GenericArguments.Count != 2
-                        || retGeneric.GenericArguments[0] != method.GenericParameters[0]
-                        || retGeneric.GenericArguments[1] != method.GenericParameters[1])
+                    if (!method.IsStatic || !method.HasBody || !method.HasGenericParameters)
                         continue;
 
                     ParameterDefinition? fieldParam = null;
@@ -874,10 +875,38 @@ internal static class AndroidCompatRewriterPipeline
                     if (fieldParam is null || !UsesDynamicMethod(method))
                         continue;
 
-                    importedBridge ??= module.ImportReference(CreateFieldGetterInfo);
-                    GenericInstanceMethod closedBridge = new(importedBridge);
-                    closedBridge.GenericArguments.Add(method.GenericParameters[0]);
-                    closedBridge.GenericArguments.Add(method.GenericParameters[1]);
+                    if (method.ReturnType is not GenericInstanceType retGeneric)
+                        continue;
+
+                    MethodReference? targetBridge = null;
+                    string retName = retGeneric.ElementType.FullName;
+
+                    if (method.GenericParameters.Count == 2
+                        && retGeneric.GenericArguments.Count == 2
+                        && retGeneric.GenericArguments[0] == method.GenericParameters[0]
+                        && retGeneric.GenericArguments[1] == method.GenericParameters[1])
+                    {
+                        if (retName == "System.Func`2" && UsesEmitOpCodeField(method, "Ldfld"))
+                            targetBridge = importedGetter ??= module.ImportReference(CreateFieldGetterInfo);
+                        else if (retName == "System.Action`2" && UsesEmitOpCodeField(method, "Stfld"))
+                            targetBridge = importedSetter ??= module.ImportReference(CreateFieldSetterInfo);
+                    }
+                    else if (method.GenericParameters.Count == 1
+                        && retGeneric.GenericArguments.Count == 1
+                        && retGeneric.GenericArguments[0] == method.GenericParameters[0])
+                    {
+                        if (retName == "System.Func`1" && UsesEmitOpCodeField(method, "Ldsfld"))
+                            targetBridge = importedStaticGetter ??= module.ImportReference(CreateStaticFieldGetterInfo);
+                        else if (retName == "System.Action`1" && UsesEmitOpCodeField(method, "Stsfld"))
+                            targetBridge = importedStaticSetter ??= module.ImportReference(CreateStaticFieldSetterInfo);
+                    }
+
+                    if (targetBridge is null)
+                        continue;
+
+                    GenericInstanceMethod closedBridge = new(targetBridge);
+                    for (int g = 0; g < method.GenericParameters.Count; g++)
+                        closedBridge.GenericArguments.Add(method.GenericParameters[g]);
 
                     Mono.Cecil.Cil.MethodBody body = method.Body;
                     body.ExceptionHandlers.Clear();
@@ -909,6 +938,20 @@ internal static class AndroidCompatRewriterPipeline
                     return true;
                 if (ins.Operand is TypeReference tr && tr.FullName == "System.Reflection.Emit.DynamicMethod")
                     return true;
+            }
+            return false;
+        }
+
+        private static bool UsesEmitOpCodeField(MethodDefinition method, string opCodeFieldName)
+        {
+            foreach (Instruction ins in method.Body.Instructions)
+            {
+                if (ins.Operand is FieldReference fr
+                    && fr.DeclaringType.FullName == "System.Reflection.Emit.OpCodes"
+                    && fr.Name == opCodeFieldName)
+                {
+                    return true;
+                }
             }
             return false;
         }

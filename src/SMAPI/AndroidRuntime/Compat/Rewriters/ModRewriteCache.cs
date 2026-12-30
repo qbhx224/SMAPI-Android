@@ -58,7 +58,7 @@ internal static class ModRewriteCache
     private static readonly TimeSpan TouchInterval = TimeSpan.FromHours(24);
 
     private static readonly string CacheDir = Path.Combine(EarlyConstants.ExternalFilesDir, ".smapi-cache", "mod-rewrite-v1");
-    private static string? cachedPipelineFingerprint;
+    private static readonly Dictionary<(bool RewriteMods, bool ParanoidMode), string> CachedPipelineFingerprints = new();
     private static readonly object FingerprintLock = new();
     private static readonly HashSet<string> ActiveSessionKeys = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object SessionLock = new();
@@ -67,8 +67,9 @@ internal static class ModRewriteCache
     {
         lock (FingerprintLock)
         {
-            if (cachedPipelineFingerprint != null)
-                return cachedPipelineFingerprint;
+            var key = (rewriteMods, paranoidMode);
+            if (CachedPipelineFingerprints.TryGetValue(key, out string? existing))
+                return existing;
 
             StringBuilder sb = new(512);
             sb.Append("v").Append(FormatVersion);
@@ -87,9 +88,9 @@ internal static class ModRewriteCache
                 string modFixesDir = Path.Combine(EarlyConstants.ExternalFilesDir, "ModFixes");
                 if (Directory.Exists(modFixesDir))
                 {
-                    string[] dlls = Directory.GetFiles(modFixesDir, "*.dll", SearchOption.AllDirectories);
-                    Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < dlls.Length; i++)
+                    List<string> dlls = Plugins.ModFixPluginLoader.DiscoverPluginDlls(modFixesDir);
+                    dlls.Sort(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < dlls.Count; i++)
                         AppendFileIdentity(sb, "fix", dlls[i]);
                 }
             }
@@ -99,8 +100,9 @@ internal static class ModRewriteCache
             }
 
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
-            cachedPipelineFingerprint = Convert.ToHexString(hash);
-            return cachedPipelineFingerprint;
+            string fingerprint = Convert.ToHexString(hash);
+            CachedPipelineFingerprints[key] = fingerprint;
+            return fingerprint;
         }
     }
 

@@ -65,8 +65,8 @@ internal static class EarlyConstants
 
     /// <summary>Current version for android</summary>
     internal const string AndroidFixBugVersionCode = "6";
-    internal const int AndroidBuildCode = 8;
-    internal const string RawApiVersionForAndroid = "4.5.2.7-beta2";
+    internal const int AndroidBuildCode = 9;
+    internal const string RawApiVersionForAndroid = "4.5.2.7";
 }
 
 /// <summary>Contains SMAPI's constants and assumptions.</summary>
